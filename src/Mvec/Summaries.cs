@@ -19,10 +19,11 @@ internal sealed class Summaries(Project project, Config config, Store store, Cha
             var saved = store.FindSummary(settings.Profile, doc.Hash, relative);
             if (saved?.Hash == doc.Hash)
             {
-                store.LinkSummary(settings.Profile, relative, saved.Hash);
+                if (!saved.AlreadyLinked)
+                    store.LinkSummary(settings.Profile, relative, saved.Hash);
                 return new(relative, doc.Hash, saved.Hash, saved.Text, "exact");
             }
-            if (saved is not null && ChangeFraction(saved.Source, doc.Text) < settings.ChangeThreshold)
+            if (saved?.PriorSource is { } before && ChangeFraction(before, doc.Text) < settings.ChangeThreshold)
                 return new(relative, doc.Hash, saved.Hash, saved.Text, "small_change");
             if (cacheOnly)
                 return new(relative, doc.Hash, null, null, "miss");

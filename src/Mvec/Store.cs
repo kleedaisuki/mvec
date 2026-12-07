@@ -317,17 +317,20 @@ internal sealed class Store : IDisposable
         }
     }
 
-    public SavedSummary? FindSummary(string profile, string hash, string path)
+    public CachedSummary? FindSummary(string profile, string hash, string path)
     {
         lock (readGate)
         {
             using var cmd = Sql(reader, """
-                SELECT hash,source,summary FROM summaries
+                SELECT hash, CASE WHEN hash<>$hash THEN source END, summary,
+                    EXISTS(SELECT 1 FROM summary_paths WHERE path=$path AND profile=$profile AND hash=summaries.hash)
+                FROM summaries
                 WHERE profile=$profile AND hash IN ($hash, (SELECT hash FROM summary_paths WHERE profile=$profile AND path=$path))
                 ORDER BY hash=$hash DESC LIMIT 1
                 """, null, ("$profile", profile), ("$hash", hash), ("$path", path));
             using var rows = cmd.ExecuteReader();
-            return rows.Read() ? new(rows.GetString(0), rows.GetString(1), rows.GetString(2)) : null;
+            return rows.Read() ? new(rows.GetString(0), rows.IsDBNull(1) ? null : rows.GetString(1),
+                rows.GetString(2), rows.GetBoolean(3)) : null;
         }
     }
 
@@ -385,3 +388,4 @@ internal sealed class Store : IDisposable
 }
 
 internal sealed record SavedSummary(string Hash, string Source, string Text);
+internal sealed record CachedSummary(string Hash, string? PriorSource, string Text, bool AlreadyLinked);
