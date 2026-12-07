@@ -1,3 +1,4 @@
+using System.Numerics;
 using Microsoft.Data.Sqlite;
 
 namespace Mvec;
@@ -16,31 +17,128 @@ internal sealed partial class Store
         finally { Interlocked.Increment(ref indexRevision); }
     }
 
-    public SearchReply Search(byte[] vector, int k, string? requestedMode, bool includeText = true,
-        bool cacheable = false, TelemetryTrace? trace = null)
+    private readonly Lock resultGate = new();
+    private static readonly int ReaderCount = Math.Min(4, Environment.ProcessorCount);
+    private readonly SqliteConnection?[] queryReaders = new SqliteConnection?[ReaderCount];
+    private readonly SemaphoreSlim querySlots = new(ReaderCount);
+    private readonly Lock poolGate = new();
+    private uint leasedSlots;
+
+    public async ValueTask<SearchReply> SearchAsync(byte[] vector, int k, string? requestedMode,
+        bool includeText, bool cacheable, TelemetryTrace? trace, CancellationToken ct)
     {
-        lock (readGate)
+        var key = new SearchKey(vector, k, requestedMode, includeText);
+        if (cacheable && FindCached(key, out _) is { } firstHit)
         {
-            if (!cacheable)
-                return SearchSnapshot(vector, k, requestedMode, includeText);
+            trace?.Count("search_cache_hit", 1);
+            return firstHit;
+        }
 
-            var revision = Volatile.Read(ref indexRevision);
-            if ((revision & 1) != 0)
-                return SearchSnapshot(vector, k, requestedMode, includeText);
-
-            var cache = searchResults ??= new();
-            var key = new SearchKey(vector, k, requestedMode, includeText);
-            if (cache.Find(revision, key) is { } hit)
+        var queued = trace?.Stamp() ?? 0;
+        await querySlots.WaitAsync(ct);
+        trace?.Phase("sqlite_queue", queued);
+        try
+        {
+            ct.ThrowIfCancellationRequested();
+            long revision = -1;
+            if (cacheable && FindCached(key, out revision) is { } hit)
             {
                 trace?.Count("search_cache_hit", 1);
                 return hit;
             }
 
-            var result = SearchSnapshot(vector, k, requestedMode, includeText);
-            if (revision == Volatile.Read(ref indexRevision))
-                cache.Add(key, result);
+            int slot;
+            lock (poolGate)
+            {
+                slot = BitOperations.TrailingZeroCount(~leasedSlots);
+                leasedSlots |= 1U << slot;
+            }
+
+            SearchReply result;
+            try
+            {
+                result = SearchWithReader(slot, vector, k, requestedMode, includeText);
+            }
+            finally
+            {
+                lock (poolGate)
+                    leasedSlots &= ~(1U << slot);
+            }
+
+            if ((revision & 1) == 0)
+                RememberResult(revision, key, result);
             return result;
         }
+        finally { querySlots.Release(); }
+    }
+
+    private SearchReply SearchWithReader(int slot, byte[] vector, int k, string? requestedMode, bool includeText)
+    {
+        if (slot != 0)
+        {
+            var db = queryReaders[slot] ??= OpenQueryReader(overflow: true);
+            return SearchSnapshot(db, vector, k, requestedMode, includeText);
+        }
+
+        // Reuse the control connection and existing pager budget on the usual single-query path.
+        lock (readGate)
+            return SearchSnapshot(reader, vector, k, requestedMode, includeText);
+    }
+
+    private SqliteConnection OpenQueryReader(bool overflow)
+    {
+        var db = Open();
+        try
+        {
+            if (overflow)
+            {
+                using var configure = Sql(db, "PRAGMA query_only=ON; PRAGMA cache_size=-512;");
+                configure.ExecuteNonQuery();
+            }
+            ConfigureQueryMapping(db);
+            return db;
+        }
+        catch
+        {
+            db.Dispose();
+            throw;
+        }
+    }
+
+    private void ConfigureQueryMapping(SqliteConnection db)
+    {
+        if (search.MmapBytes == 0)
+            return;
+        using var configure = Sql(db, FormattableString.Invariant($"PRAGMA mmap_size={search.MmapBytes}"));
+        configure.ExecuteScalar();
+    }
+
+    private SearchReply? FindCached(SearchKey key, out long revision)
+    {
+        lock (resultGate)
+        {
+            revision = Volatile.Read(ref indexRevision);
+            return (revision & 1) == 0 ? searchResults?.Find(revision, key) : null;
+        }
+    }
+
+    private void RememberResult(long revision, SearchKey key, SearchReply result)
+    {
+        lock (resultGate)
+        {
+            if (revision != Volatile.Read(ref indexRevision))
+                return;
+            var cache = searchResults ??= new();
+            if (cache.Find(revision, key) is null)
+                cache.Add(key, result);
+        }
+    }
+
+    private void DisposeQueryReaders()
+    {
+        foreach (var db in queryReaders)
+            db?.Dispose();
+        querySlots.Dispose();
     }
 
     // The embedding cache shares the same immutable vector reference on a

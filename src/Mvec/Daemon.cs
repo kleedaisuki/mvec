@@ -170,8 +170,8 @@ internal static class Daemon
             SearchReply result;
             try
             {
-                result = store.Search(query.Vector, k, request.Mode, includeText: request.LocationsOnly != true,
-                    cacheable: query.Origin != QueryEmbeddingOrigin.Provider, trace: trace);
+                result = await store.SearchAsync(query.Vector, k, request.Mode, includeText: request.LocationsOnly != true,
+                    cacheable: query.Origin != QueryEmbeddingOrigin.Provider, trace: trace, ct: token);
             }
             finally { trace?.Phase("sqlite_search", started); }
             trace?.Count("hits", result.Hits.Length);

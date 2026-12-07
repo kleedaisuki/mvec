@@ -54,6 +54,7 @@ internal sealed class Journey(string executable, string scratch)
             await ExactAsync(Path.Join(working, "exact"));
             await ApproximateAsync(Path.Join(working, "ann"));
             await QueryCacheAsync(Path.Join(working, "cache"));
+            await DenseSnapshotsAsync(Path.Join(working, "dense"));
             await RetiredCacheAsync(Path.Join(working, "history"));
             await TraceAsync(Path.Join(working, "trace"));
             await SummaryAsync(Path.Join(working, "oauth"), chat);
@@ -424,6 +425,45 @@ internal sealed class Journey(string executable, string scratch)
             "closing input drains pending tool calls");
         await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
         Check(child.ExitCode == 0, "pipelined MCP exits when all replies are sent");
+    }
+
+    private async Task DenseSnapshotsAsync(string project)
+    {
+        const string left = "Initial compiler source for exact search.";
+        const string right = "Unchanged compiler source for exact search.";
+        const string updated = "Revised compiler source for exact search.";
+        await InitAsync(project, "openrouter", "exact");
+        Write(project, "left.md", left);
+        Write(project, "right.md", right);
+        await using var daemon = await StartDaemonAsync(project);
+        var target = new Project(project);
+        for (var i = 0; i < 3; i++)
+            Check(ChunkAt(await SearchAsync(project, right, 2), "left.md") == left, "old revision can be cached");
+
+        await using var providerWait = Hold("DENSE_QUERY_BEFORE_UPDATE");
+        var waiting = SearchAsync(project, "DENSE_QUERY_BEFORE_UPDATE find source", 2);
+        await providerWait.Arrived.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        Write(project, "left.md", updated);
+        await WaitAsync(project, "dense edit queued", HasPending);
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        var wave = Enumerable.Range(0, 12).Select(i => Ipc.CallAsync(target,
+            new Request("search", i % 2 == 0 ? right : $"Find source variation {i}", 2, "exact"), limit.Token));
+        foreach (var reply in await Task.WhenAll(wave))
+        {
+            Check(reply.Ok && reply.Result is { } result && Current(result),
+                "dense cached and uncached searches rank both files in the newly committed snapshot");
+        }
+        Check(!waiting.IsCompleted, "independent queries and commits progress during an unrelated provider wait");
+        providerWait.Release();
+        Check(Current(await waiting), "a postponed query acquires its snapshot when ranking becomes ready");
+
+        bool Current(JsonElement result)
+        {
+            var matches = Hits(result);
+            return matches.Length == 2 && ChunkAt(result, "left.md") == updated && ChunkAt(result, "right.md") == right
+                && matches[0].GetProperty("score").GetDouble() >= matches[1].GetProperty("score").GetDouble();
+        }
     }
 
     private async Task RetiredCacheAsync(string project)

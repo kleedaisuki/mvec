@@ -56,7 +56,7 @@ internal sealed partial class Store : IDisposable
             if (!Equals(wal.ExecuteScalar(), "wal"))
                 throw new InvalidOperationException("The index database requires SQLite WAL mode.");
             Initialize(config);
-            reader = Open();
+            reader = OpenQueryReader(overflow: false);
         }
         catch
         {
@@ -306,16 +306,16 @@ internal sealed partial class Store : IDisposable
         Console.Error.WriteLine($"mvec: trained Vec1 ANN ({size} live vectors; {buckets} buckets, {sample} training vectors)");
     }
 
-    private SearchReply SearchSnapshot(byte[] vector, int k, string? requestedMode, bool includeText)
+    private SearchReply SearchSnapshot(SqliteConnection db, byte[] vector, int k, string? requestedMode, bool includeText)
     {
-        using var tx = reader.BeginTransaction(deferred: true);
-        var trained = Meta(reader, "mode", tx) == "ann";
+        using var tx = db.BeginTransaction(deferred: true);
+        var trained = Meta(db, "mode", tx) == "ann";
         var ann = trained && requestedMode != "exact";
         var mode = ann ? "ann" : "exact";
         var budget = ann ? k * search.Candidates : k;
         // The unquantized IVF index is exact when searched across all its buckets.
         var probe = ann && search.Probe < 1 ? search.Probe : MaxBuckets;
-        using var cmd = Sql(reader, includeText ? ReadHits : LocateHits, tx,
+        using var cmd = Sql(db, includeText ? ReadHits : LocateHits, tx,
             ("$vector", vector), ("$opts", 0), ("$k", k));
         var hits = new List<SearchHit>(k);
         long? available = null;
@@ -335,7 +335,7 @@ internal sealed partial class Store : IDisposable
             rows.Close();
             if (available is null)
             {
-                using var count = Sql(reader, "SELECT count(*) FROM vectors", tx);
+                using var count = Sql(db, "SELECT count(*) FROM vectors", tx);
                 available = (long)count.ExecuteScalar()!;
             }
             if (available <= budget)
@@ -423,6 +423,7 @@ internal sealed partial class Store : IDisposable
 
     public void Dispose()
     {
+        DisposeQueryReaders();
         reader.Dispose();
         writer.Dispose();
     }
