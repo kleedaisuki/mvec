@@ -23,6 +23,7 @@ internal sealed record SummaryReply(string Path, string? DocumentHash, string? S
     DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
 [JsonSerializable(typeof(Request))]
 [JsonSerializable(typeof(Reply))]
+[JsonSerializable(typeof(string[]))]
 [JsonSerializable(typeof(SearchReply))]
 [JsonSerializable(typeof(DaemonStatus))]
 [JsonSerializable(typeof(SummaryReply))]

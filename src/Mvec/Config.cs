@@ -37,8 +37,9 @@ internal sealed class Config
             throw new InvalidDataException("Invalid [search] mode, train_min_vectors, probe, candidates or mmap_bytes.");
         var i = config.Index;
         if (i.ChunkChars is < 128 or > 16000 || i.MaxFileBytes is < 128 or > 134_217_728
-            || i.ReconcileSeconds is < 1 or > 86400 || i.RetiredCacheBytes is < 0 or > 1_073_741_824)
-            throw new InvalidDataException("Invalid [index] chunk_chars, max_file_bytes, reconcile_seconds or retired_cache_bytes.");
+            || i.ReconcileSeconds is < 1 or > 86400 || i.RetiredCacheBytes is < 0 or > 1_073_741_824
+            || i.Chunking is not ("line" or "stable"))
+            throw new InvalidDataException("Invalid [index] chunk_chars, chunking, max_file_bytes, reconcile_seconds or retired_cache_bytes.");
         if (string.IsNullOrWhiteSpace(config.Summary.Model) || config.Summary.MaxChars is < 128 or > 1_000_000
             || !(config.Summary.ChangeThreshold >= 0 && config.Summary.ChangeThreshold <= 1))
             throw new InvalidDataException("Invalid [summary] model, max_chars or change_threshold.");
@@ -128,6 +129,7 @@ internal sealed class SearchConfig
 internal sealed class IndexConfig
 {
     [TomlPropertyName("chunk_chars")] public int ChunkChars { get; set; } = 1800;
+    [TomlPropertyName("chunking")] public string Chunking { get; set; } = "line";
     [TomlPropertyName("max_file_bytes")] public int MaxFileBytes { get; set; } = 2 * 1024 * 1024;
     [TomlPropertyName("reconcile_seconds")] public int ReconcileSeconds { get; set; } = 300;
     [TomlPropertyName("retired_cache_bytes")] public long RetiredCacheBytes { get; set; } = 8 * 1024 * 1024;

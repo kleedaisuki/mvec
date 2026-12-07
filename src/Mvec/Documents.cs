@@ -91,18 +91,118 @@ internal sealed record Document(string Path, string Hash, string Text)
         catch (DecoderFallbackException) { return null; }
     }
 
-    public IEnumerable<Chunk> Chunks(int size)
+    public IEnumerable<Chunk> Chunks(int size) => Chunks(size, 0, Text.Length, 1);
+
+    public IEnumerable<Chunk> Chunks(int size, IReadOnlyList<Chunk> previous)
     {
-        var line = 1;
-        for (var start = 0; start < Text.Length;)
+        if (previous.Count < 2)
         {
-            var end = start + Math.Min(size, Text.Length - start);
-            if (end < Text.Length)
+            foreach (var chunk in Chunks(size))
+                yield return chunk;
+            yield break;
+        }
+
+        var prefix = 0;
+        var prefixEnd = 0;
+        while (prefix < previous.Count)
+        {
+            var chunk = previous[prefix];
+            if (!Matches(chunk, chunk.StartOffset) ||
+                !Text.AsSpan(prefixEnd, chunk.StartOffset - prefixEnd).IsWhiteSpace())
+                break;
+            prefix++;
+            prefixEnd = chunk.EndOffset;
+        }
+
+        // Whitespace-only chunks are omitted, so the last stored end need not be EOF.
+        var last = previous[^1];
+        var shift = LastContent(Text) - (last.StartOffset + LastContent(last.Text));
+        var suffix = previous.Count;
+        var suffixStart = Text.Length;
+        while (suffix > prefix)
+        {
+            var chunk = previous[suffix - 1];
+            var start = chunk.StartOffset + shift;
+            var end = chunk.EndOffset + shift;
+            if (start < prefixEnd || !Matches(chunk, start) ||
+                !Text.AsSpan(end, suffixStart - end).IsWhiteSpace())
+                break;
+            suffix--;
+            suffixStart = start;
+        }
+
+        // Keep small insertions at a boundary from accumulating tiny standalone chunks.
+        var dirty = Text.AsSpan(prefixEnd, suffixStart - prefixEnd);
+        if (dirty.Length < size / 2 && !dirty.IsWhiteSpace())
+        {
+            if (suffix < previous.Count)
+            {
+                suffixStart = previous[suffix].EndOffset + shift;
+                suffix++;
+            }
+            else if (prefix > 0)
+            {
+                prefix--;
+                prefixEnd = prefix == 0 ? 0 : previous[prefix - 1].EndOffset;
+            }
+        }
+
+        var offset = 0;
+        var line = 1;
+        for (var i = 0; i < prefix; i++)
+            yield return Rebase(previous[i], 0, ref offset, ref line);
+
+        foreach (var chunk in Chunks(size, prefixEnd, suffixStart, line))
+            yield return chunk;
+        line += CountLineBreaks(Text.AsSpan(prefixEnd, suffixStart - prefixEnd));
+        offset = suffixStart;
+
+        for (var i = suffix; i < previous.Count; i++)
+            yield return Rebase(previous[i], shift, ref offset, ref line);
+    }
+
+    private bool Matches(Chunk chunk, int start)
+    {
+        var length = chunk.EndOffset - chunk.StartOffset;
+        return start >= 0 && start <= Text.Length - length && IsBoundary(start) &&
+            IsBoundary(start + length) && Text.AsSpan(start, length).SequenceEqual(chunk.Text);
+    }
+
+    private bool IsBoundary(int at) => at == 0 || at == Text.Length ||
+        (!char.IsLowSurrogate(Text[at]) && (Text[at - 1] != '\r' || Text[at] != '\n'));
+
+    private static int LastContent(string text)
+    {
+        var at = text.Length - 1;
+        while (at >= 0 && char.IsWhiteSpace(text[at]))
+            at--;
+        return at;
+    }
+
+    private Chunk Rebase(Chunk chunk, int shift, ref int offset, ref int line)
+    {
+        var start = chunk.StartOffset + shift;
+        var end = chunk.EndOffset + shift;
+        line += CountLineBreaks(Text.AsSpan(offset, start - offset));
+        var endLine = line + chunk.EndLine - chunk.StartLine;
+        var result = start == chunk.StartOffset && line == chunk.StartLine ? chunk :
+            new(chunk.Hash, chunk.Text, start, end, line, endLine);
+        offset = end;
+        line = endLine + (chunk.Text[^1] is '\r' or '\n' ? 1 : 0);
+        return result;
+    }
+
+    private IEnumerable<Chunk> Chunks(int size, int start, int limit, int line)
+    {
+        while (start < limit)
+        {
+            var end = start + Math.Min(size, limit - start);
+            if (end < limit)
             {
                 var newline = Text.AsSpan(start, end - start).LastIndexOfAny('\r', '\n');
                 if (newline >= size / 2)
                     end = start + newline + 1;
-                if (end < Text.Length && (char.IsLowSurrogate(Text[end]) || (Text[end - 1] == '\r' && Text[end] == '\n')))
+                if (!IsBoundary(end))
                     end++;
             }
             var startLine = line;

@@ -55,11 +55,14 @@ internal sealed class Journey(string executable, string scratch)
             await ApproximateAsync(Path.Join(working, "ann"));
             await QueryCacheAsync(Path.Join(working, "cache"));
             await DenseSnapshotsAsync(Path.Join(working, "dense"));
+            await LocalUpdateAsync(Path.Join(working, "local"));
+            await DeltaActivationAsync(Path.Join(working, "delta"));
+            await BulkActivationAsync(Path.Join(working, "bulk"));
             await RetiredCacheAsync(Path.Join(working, "history"));
             await TraceAsync(Path.Join(working, "trace"));
             await SummaryAsync(Path.Join(working, "oauth"), chat);
             Check(routerCalls > 0 && voyageCalls > 0 && largestBatch > 1, "both provider adapters and batching exercised");
-            Console.WriteLine("mvec journey passed: auto-start, deferred refresh, shutdown flush, exact and ANN, query deduplication, bounded history, correlated telemetry, restart, isolation, summaries and MCP");
+            Console.WriteLine("mvec journey passed: auto-start, deferred refresh, shutdown flush, exact and ANN, concurrent snapshots, local updates, query deduplication, bounded history, correlated telemetry, restart, isolation, summaries and MCP");
         }
         finally { Directory.Delete(working, recursive: true); }
     }
@@ -466,6 +469,79 @@ internal sealed class Journey(string executable, string scratch)
         }
     }
 
+    private async Task DeltaActivationAsync(string project)
+    {
+        const string file = "compiler.cs";
+        const string shared = "mirror.cs";
+        const int lines = 8;
+        var original = "// DELTASTORE selected lowering block".PadRight(80, ' ') + "\n";
+        var updated = original.Replace("selected", "replaced", StringComparison.Ordinal);
+        var tail = string.Concat(Enumerable.Range(1, lines - 1).Select(i =>
+            $"// DELTASTORE unchanged compiler case {i}".PadRight(80, ' ') + "\n"));
+        await InitAsync(project, "openrouter", "exact");
+        Write(project, file, original + tail);
+        Write(project, shared, original);
+        await using var daemon = await StartDaemonAsync(project);
+        await SearchAsync(project, original, 2);
+        Check(Count(await CallAsync(project, true, "status"), "vectors") == lines,
+            "two paths share the first vector of a large indexed file");
+
+        Write(project, file, updated + tail);
+        await WaitAsync(project, "single-file delta queued", HasPending);
+        var changed = await SearchAsync(project, updated, 2);
+        Check(ChunkAt(changed, file) == updated && ChunkAt(changed, shared) == original,
+            "an equal-width block edit preserves the old vector in its other file");
+        Check(Count(await CallAsync(project, true, "status"), "vectors") == lines + 1,
+            "the single-file delta activates only the changed block");
+
+        File.Delete(Path.Join(project, shared));
+        await WaitAsync(project, "last old vector reference queued", HasPending);
+        await SearchAsync(project, updated, 2);
+        Check(Count(await CallAsync(project, true, "status"), "vectors") == lines,
+            "deleting the last reference retires the old block");
+
+        Write(project, file, original + tail);
+        await WaitAsync(project, "single-file revert queued", HasPending);
+        Check(ChunkAt(await SearchAsync(project, original, 1), file) == original
+            && indexed[original] == 1 && indexed[updated] == 1,
+            "the single-file delta reactivates a retired block from the historical cache");
+    }
+
+    private async Task BulkActivationAsync(string project)
+    {
+        await InitAsync(project, "openrouter", "exact");
+        const int paths = 8, slices = 6;
+        var shared = Payload("shared outside the replaced paths");
+        Write(project, "retained.md", shared);
+        for (var i = 0; i < paths; i++)
+            Write(project, $"bulk-{i}.md", Payload($"original bulk file {i}"));
+
+        await using var daemon = await StartDaemonAsync(project);
+        var initial = await SearchAsync(project, "bulk activation reconciliation", 100);
+        var status = await CallAsync(project, true, "status");
+        Check(Hits(initial).Length == paths + 1 && Count(status, "chunks") == (paths + 1) * slices
+            && Count(status, "vectors") == (paths + 1) * slices, "bulk activation publishes every distinct vector");
+
+        for (var i = 0; i < paths; i++)
+            Write(project, $"bulk-{i}.md", shared);
+        await WaitAsync(project, "all replacements queued", s => Count(s, "pending_paths") == paths);
+        var replaced = await SearchAsync(project, "bulk shared-vector replacement", 100);
+        status = await CallAsync(project, true, "status");
+        Check(Hits(replaced).Length == paths + 1 && Count(status, "chunks") == (paths + 1) * slices
+            && Count(status, "vectors") == slices, "bulk replacement keeps outside references and retires only unreferenced vectors");
+
+        for (var i = 0; i < paths; i++)
+            Write(project, $"bulk-{i}.md", Payload($"original bulk file {i}"));
+        await WaitAsync(project, "all reversions queued", s => Count(s, "pending_paths") == paths);
+        await SearchAsync(project, "bulk reactivation uses retired embeddings", 100);
+        status = await CallAsync(project, true, "status");
+        Check(Count(status, "vectors") == (paths + 1) * slices
+            && indexed[Payload("original bulk file 0")[..97]] == 1, "bulk reactivation restores recent history without new document requests");
+
+        static string Payload(string label) => string.Concat(Enumerable.Range(0, slices)
+            .Select(i => $"{label}, slice {i}: ".PadRight(96, 'x') + "\n"));
+    }
+
     private async Task RetiredCacheAsync(string project)
     {
         const string reused = "Revert target with a cached document embedding";
@@ -483,9 +559,52 @@ internal sealed class Journey(string executable, string scratch)
         Check(indexed[reused] == 2, "older retired content is evicted and can be embedded again");
     }
 
+    private async Task LocalUpdateAsync(string root)
+    {
+        const string marker = "LOCAL_UPDATE_CASE";
+        const string originalPath = "large.txt";
+        const string renamedPath = "renamed.txt";
+        const string inserted = "LOCAL_UPDATE_CASE inserted résumé 🧪\r\n";
+        var source = string.Concat(Enumerable.Range(0, 250).Select(i =>
+            $"{marker} item {i:D4}: identifier value{i} has a syntax tree.\r\n"));
+        var target = new Document(originalPath, "", source).Chunks(128).Last();
+        await InitAsync(root, "openrouter", "exact");
+        Write(root, originalPath, source);
+        await using (var daemon = await StartDaemonAsync(root))
+            Check(ChunkAt(await SearchAsync(root, target.Text, 1), originalPath) == target.Text,
+                "legacy segmentation publishes the expected suffix");
+
+        var before = Inputs();
+        var project = new Project(root);
+        var settings = File.ReadAllText(project.ConfigPath);
+        File.WriteAllText(project.ConfigPath, settings.Replace("[index]", "[index]\nchunking = \"stable\"", StringComparison.Ordinal));
+        await using (var daemon = await StartDaemonAsync(root))
+        {
+            Check(ChunkAt(await SearchAsync(root, target.Text, 1), originalPath) == target.Text && Inputs() == before,
+                "enabling stable chunking does not re-embed an unchanged legacy index");
+            Write(root, originalPath, inserted + source);
+            await WaitAsync(root, "local insertion observed", HasPending);
+            var changed = Hits(await SearchAsync(root, target.Text, 1)).Single();
+            Check(Text(changed, "chunk") == target.Text && Count(changed, "start_offset") == target.StartOffset + inserted.Length
+                && Count(changed, "end_offset") == target.EndOffset + inserted.Length
+                && Count(changed, "start_line") == target.StartLine + 1 && Count(changed, "end_line") == target.EndLine + 1,
+                "an insertion shifts UTF-16 offsets and CRLF lines without changing suffix text");
+            var after = Inputs();
+            Check(after > before && after - before <= 3, "a local insertion embeds only the changed area");
+
+            File.Move(Path.Join(root, originalPath), Path.Join(root, renamedPath));
+            await WaitAsync(root, "both rename paths observed", s => Count(s, "pending_paths") >= 2);
+            Check(ChunkAt(await SearchAsync(root, target.Text, 1), renamedPath) == target.Text && Inputs() == after,
+                "a same-content rename keeps the edited chunk layout and all vectors");
+        }
+
+        int Inputs() => indexed.Where(item => item.Key.Contains(marker, StringComparison.Ordinal)).Sum(item => item.Value);
+    }
+
     private async Task TraceAsync(string root)
     {
         const string privateText = "TELEMETRY_TEST_PRIVATE_PAYLOAD";
+        const string revised = privateText + " edited";
         await InitAsync(root, "openrouter", "exact");
         var project = new Project(root);
         File.AppendAllText(project.ConfigPath, "\n\n[daemon]\nidle_seconds = 2\n");
@@ -497,7 +616,18 @@ internal sealed class Journey(string executable, string scratch)
         {
             await SearchAsync(root, privateText, 1);
             await SearchAsync(root, privateText, 1);
+            await SearchAsync(root, privateText, 1);
+            Write(root, "telemetry.md", revised);
+            await WaitAsync(root, "trace edit queued", HasPending);
+            Check(ChunkAt(await SearchAsync(root, privateText, 1), "telemetry.md") == revised,
+                "a committed edit invalidates cached ranked hits while keeping the query vector");
+            Check(ChunkAt(await SearchAsync(root, privateText, 1), "telemetry.md") == revised,
+                "the current revision can be cached");
             await TestMcpAsync(root);
+            File.Delete(Path.Join(root, "telemetry.md"));
+            await WaitAsync(root, "trace deletion queued", HasPending);
+            Check(Hits(await SearchAsync(root, privateText, 1)).Length == 0,
+                "a committed deletion invalidates cached ranked hits");
             await WaitForIdleExitAsync(project);
         }
         finally
@@ -510,17 +640,20 @@ internal sealed class Journey(string executable, string scratch)
         Check(lines.All(line => !line.Contains(privateText, StringComparison.Ordinal)), "telemetry excludes request and document text");
         var events = lines.Select(Parse).ToArray();
         var searches = events.Where(e => Text(e, "event") == "daemon" && Text(e, "method") == "search").ToArray();
-        Check(searches.Length == 3 && searches.All(e =>
+        Check(searches.Length == 7 && searches.All(e =>
         {
             var id = Text(e, "request_id");
             return events.Any(client => Text(client, "event") == "client" && Text(client, "request_id") == id)
                 && e.GetProperty("phases_us").TryGetProperty("sqlite_search", out _);
         }), "CLI and MCP request IDs link to daemon phases");
-        var first = searches.Single(e => e.TryGetProperty("refresh_id", out _));
-        Check(events.Any(e => Text(e, "event") == "refresh" && Text(e, "refresh_id") == Text(first, "refresh_id"))
+        var updates = searches.Where(e => e.TryGetProperty("refresh_id", out _)).ToArray();
+        Check(updates.Length == 3 && updates.All(update =>
+            events.Any(e => Text(e, "event") == "refresh" && Text(e, "refresh_id") == Text(update, "refresh_id")))
             && events.Count(e => Text(e, "event") == "query_provider") == 2
             && searches.Any(e => Text(e, "query_origin") == "cache"),
             "shared refresh and successful query cache hits have distinct accounting");
+        Check(searches.Count(e => e.GetProperty("counts").TryGetProperty("search_cache_hit", out var hit)
+            && hit.GetInt64() == 1) == 2, "ranking cache hits are distinct from query vector hits");
         Check(events.Any(e => Text(e, "event") == "startup") && events.Any(e => Text(e, "event") == "shutdown"),
             "daemon lifecycle telemetry is available");
     }

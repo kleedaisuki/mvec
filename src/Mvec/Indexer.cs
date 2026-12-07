@@ -18,6 +18,8 @@ internal sealed class Indexer : IDisposable
     private readonly Embeddings embeddings;
     private readonly FileSystemWatcher watcher;
     private readonly string recipe;
+    private readonly string legacyRecipe;
+    private readonly bool stableChunks;
     private readonly int groupSize;
     private readonly Lock gate = new();
     private readonly TimeSpan reconcileInterval;
@@ -37,7 +39,9 @@ internal sealed class Indexer : IDisposable
         this.config = config;
         this.store = store;
         this.embeddings = embeddings;
-        recipe = FormattableString.Invariant($"line-v1/{config.ChunkChars}");
+        stableChunks = config.Chunking == "stable";
+        legacyRecipe = FormattableString.Invariant($"line-v1/{config.ChunkChars}");
+        recipe = stableChunks ? FormattableString.Invariant($"line-stable-v1/{config.ChunkChars}") : legacyRecipe;
         groupSize = Math.Clamp(embeddings.BatchSize * embeddings.DocumentParallelism, 64, 512);
         reconcileInterval = TimeSpan.FromSeconds(config.ReconcileSeconds);
         watcher = new(project.Root)
@@ -185,20 +189,24 @@ internal sealed class Indexer : IDisposable
     {
         var start = trace?.Stamp() ?? 0;
         var known = store.IndexedFiles();
+        var canReuseLayout = stableChunks && known.Count > 0;
         trace?.Phase("index_snapshot", start);
         var observed = OperatingSystem.IsWindows() ? new HashSet<string>(Project.PathComparer) : null;
         foreach (var path in Files(project.Root, ct))
         {
             var indexed = known.Remove(path, out var version);
             observed?.Add(path);
-            if (Stage(path, trace, ct, indexed, version.Recipe == recipe ? version.Hash : null) is { } file)
+            if (Stage(path, trace, ct, indexed, AcceptsRecipe(version.Recipe) ? version.Hash : null,
+                reuseLayout: canReuseLayout && !indexed) is { } file)
                 yield return file;
         }
         foreach (var (path, version) in known)
-            if (Stage(path, trace, ct, indexed: true, version.Recipe == recipe ? version.Hash : null,
+            if (Stage(path, trace, ct, indexed: true, AcceptsRecipe(version.Recipe) ? version.Hash : null,
                 missing: observed?.Contains(path) == true || !project.Includes(path, config)) is { } file)
                 yield return file;
     }
+
+    private bool AcceptsRecipe(string? stored) => stored == recipe || (stableChunks && stored == legacyRecipe);
 
     private IEnumerable<string> Files(string directory, CancellationToken ct)
     {
@@ -276,20 +284,26 @@ internal sealed class Indexer : IDisposable
     }
 
     private PendingFile? Stage(string path, TelemetryTrace? trace, CancellationToken ct,
-        bool? indexed = null, string? indexedHash = null, bool missing = false)
+        bool? indexed = null, string? indexedHash = null, bool missing = false, bool reuseLayout = false)
     {
         ct.ThrowIfCancellationRequested();
         trace?.Count("paths_examined", 1);
         var start = trace?.Stamp() ?? 0;
         try
         {
+            if (indexed is null)
+            {
+                var previous = store.IndexedFile(path);
+                indexed = previous.Hash is not null;
+                indexedHash = AcceptsRecipe(previous.Recipe) ? previous.Hash : null;
+                reuseLayout = stableChunks && !indexed.Value;
+            }
             var unchanged = false;
             var doc = missing ? null : Document.Read(project, path, config.MaxFileBytes, indexedHash, out unchanged);
-            if (unchanged || (indexed is null && doc is not null && store.IsIndexed(doc, recipe)))
+            if (unchanged || (doc is null && !indexed.Value))
                 return null;
-            if (doc is null && !(indexed ?? store.HasPath(path)))
-                return null;
-            return new(path, doc?.Hash, doc?.Chunks(config.ChunkChars).ToArray() ?? [], missing, doc?.Text.Length ?? 0);
+            return new(path, doc?.Hash, doc is null ? [] : ComputeChunks(doc, indexed.Value, reuseLayout), missing,
+                doc?.Text.Length ?? 0);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -298,6 +312,15 @@ internal sealed class Indexer : IDisposable
             return null;
         }
         finally { trace?.Phase("stage", start); }
+    }
+
+    private Chunk[] ComputeChunks(Document doc, bool indexed, bool reuseLayout)
+    {
+        var size = config.ChunkChars;
+        if (!stableChunks || (!indexed && !reuseLayout) || doc.Text.Length <= size)
+            return doc.Chunks(size).ToArray();
+        var matchingContent = reuseLayout ? doc.Hash : null;
+        return doc.Chunks(size, store.FileChunks(doc.Path, recipe, legacyRecipe, matchingContent)).ToArray();
     }
 
     private IEnumerable<List<PendingFile>> Groups(IEnumerable<PendingFile> files)
@@ -328,6 +351,13 @@ internal sealed class Indexer : IDisposable
         {
             while (current is { } ready)
             {
+                if (!ready.NeedsEmbedding)
+                {
+                    // A cached move can publish both paths while a shared vector stays live.
+                    current = StartNext();
+                    Commit(ready.Files, trace, ct);
+                    continue;
+                }
                 Commit(ready.Files.Where(x => x.Hash is null), trace, ct);
                 await SaveAsync(ready, trace, providerLifetime.Token);
                 // The next group can now see these cached vectors. Its provider calls
@@ -350,10 +380,10 @@ internal sealed class Indexer : IDisposable
             ct.ThrowIfCancellationRequested();
             if (!groups.MoveNext())
                 return null;
-            var files = groups.Current;
-            var missing = files.SelectMany(x => x.Chunks).DistinctBy(x => x.Hash)
-                .Where(x => !store.HasEmbedding(x.Hash)).Chunk(embeddings.BatchSize).ToArray();
-            var group = new DownloadGroup(files, missing);
+            var groupFiles = groups.Current;
+            var chunks = groupFiles.SelectMany(x => x.Chunks).DistinctBy(x => x.Hash);
+            var missing = store.MissingChunks(chunks).Chunk(embeddings.BatchSize).ToArray();
+            var group = new DownloadGroup(groupFiles, missing);
             FillRequests(group, trace, providerLifetime.Token);
             return group;
         }
@@ -361,8 +391,8 @@ internal sealed class Indexer : IDisposable
 
     private void FillRequests(DownloadGroup group, TelemetryTrace? trace, CancellationToken ct)
     {
-        while (group.Active.Count < embeddings.DocumentParallelism &&
-            group.TryTake(out var chunks) && !ct.IsCancellationRequested)
+        while (!ct.IsCancellationRequested && group.Active.Count < embeddings.DocumentParallelism &&
+            group.TryTake(out var chunks))
             group.Active.Add(new(chunks, EmbedAsync(chunks, trace, ct)));
     }
 
@@ -423,7 +453,7 @@ internal sealed class Indexer : IDisposable
         void Write()
         {
             var start = trace?.Stamp() ?? 0;
-            try { store.ReplaceFiles(recipe, rows); }
+            try { store.ReplaceFiles(recipe, rows, trace); }
             finally { trace?.Phase("index_write", start); }
             trace?.Count("file_commits", rows.Count);
             rows.Clear();
@@ -467,6 +497,7 @@ internal sealed class Indexer : IDisposable
         private int next;
         public readonly List<PendingFile> Files = files;
         public readonly List<Download> Active = [];
+        public bool NeedsEmbedding => missing.Length != 0;
 
         public bool TryTake(out Chunk[] chunks)
         {

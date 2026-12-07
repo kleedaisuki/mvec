@@ -140,19 +140,6 @@ internal sealed partial class Store : IDisposable
         SetMeta("mode", "exact", tx);
     }
 
-    public bool IsIndexed(Document doc, string recipe)
-    {
-        using var cmd = Sql(writer, "SELECT 1 FROM files WHERE path=$path AND hash=$hash AND recipe=$recipe",
-            null, ("$path", doc.Path), ("$hash", doc.Hash), ("$recipe", recipe));
-        return cmd.ExecuteScalar() is not null;
-    }
-
-    public bool HasPath(string path)
-    {
-        using var cmd = Sql(writer, "SELECT 1 FROM files WHERE path=$path", null, ("$path", path));
-        return cmd.ExecuteScalar() is not null;
-    }
-
     public string[] Descendants(string path)
     {
         // The binary range contains exactly paths with this directory prefix.
@@ -202,13 +189,19 @@ internal sealed partial class Store : IDisposable
         historyDirty = true;
     }
 
-    public void ReplaceFiles(string recipe, IReadOnlyList<(string Path, string? Hash, Chunk[] Chunks)> files)
+    public void ReplaceFiles(string recipe, IReadOnlyList<(string Path, string? Hash, Chunk[] Chunks)> files, TelemetryTrace? trace = null)
     {
         if (files.Count == 0)
             return;
-        if (files.Count >= 4 && files.Sum(file => file.Chunks.Length) >= 16)
+        if (files.Count >= 2 && files.Sum(static file => file.Chunks.Length) >= 16)
         {
-            ReplaceFilesSet(recipe, files);
+            ReplaceFilesSet(recipe, files, trace);
+            return;
+        }
+        if (files.Count == 1 && files[0] is var (deltaPath, deltaHash, deltaChunks) &&
+            deltaHash is not null && deltaChunks.Length >= 4)
+        {
+            ReplaceFileDelta(recipe, deltaPath, deltaHash, deltaChunks, trace);
             return;
         }
         using var tx = writer.BeginTransaction();
