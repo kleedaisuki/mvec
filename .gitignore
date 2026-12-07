@@ -10,3 +10,6 @@ compile_commands.json
 .env
 .env.*
 *.env
+
+# Python benchmark caches
+__pycache__/
