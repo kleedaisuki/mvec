@@ -2,10 +2,34 @@ using Microsoft.Data.Sqlite;
 
 namespace Mvec;
 
-internal sealed class Store : IDisposable
+internal sealed partial class Store : IDisposable
 {
     private const int MaxBuckets = 128;
+    private const int MaxCandidates = 33_554_432;
     private const string Flat = """{"index":"flat","distance":"cos"}""";
+    private const string RankHits = """
+        WITH nearest AS MATERIALIZED (
+            SELECT rowid, distance AS d FROM vectors($vector,$opts)
+        ),
+        ranked AS (
+            SELECT c.path,n.rowid,c.start_offset,c.end_offset,c.start_line,c.end_line,n.d,
+                row_number() OVER (PARTITION BY c.path ORDER BY n.d,c.start_offset) AS rank
+            FROM nearest n CROSS JOIN chunks c ON c.embedding=n.rowid
+        )
+        """;
+    private const string LocateHits = RankHits + """
+
+        SELECT path,'',start_offset,end_offset,start_line,end_line,d
+        FROM ranked WHERE rank=1 ORDER BY d,path LIMIT $k
+        """;
+    private const string ReadHits = RankHits + """
+        , hits AS MATERIALIZED (
+            SELECT path,rowid,start_offset,end_offset,start_line,end_line,d
+            FROM ranked WHERE rank=1 ORDER BY d,path LIMIT $k
+        )
+        SELECT h.path,e.text,h.start_offset,h.end_offset,h.start_line,h.end_line,h.d
+        FROM hits h JOIN embeddings e ON e.id=h.rowid ORDER BY h.d,h.path
+        """;
     private readonly string connection;
     private readonly SqliteConnection writer;
     private readonly object readGate = new();
@@ -14,16 +38,20 @@ internal sealed class Store : IDisposable
 
     public Store(Project project, Config config)
     {
+        var databasePath = Path.Join(project.State, "index.db");
+        var newDatabase = !File.Exists(databasePath);
         connection = new SqliteConnectionStringBuilder
         {
-            DataSource = Path.Join(project.State, "index.db"),
+            DataSource = databasePath,
             Pooling = false,
             ForeignKeys = true
         }.ToString();
         search = config.Search;
+        retiredCacheBytes = config.Index.RetiredCacheBytes;
         writer = Open();
         try
         {
+            ConfigureVacuum(newDatabase);
             using var wal = Sql(writer, "PRAGMA journal_mode=WAL");
             if (!Equals(wal.ExecuteScalar(), "wal"))
                 throw new InvalidOperationException("The index database requires SQLite WAL mode.");
@@ -101,6 +129,7 @@ internal sealed class Store : IDisposable
         {
             RebuildFlat(tx);
         }
+        InitializeEmbeddingHistory(tx);
         tx.Commit();
     }
 
@@ -132,10 +161,14 @@ internal sealed class Store : IDisposable
         return ReadPaths(cmd);
     }
 
-    public string[] Paths()
+    public Dictionary<string, (string Hash, string Recipe)> IndexedFiles()
     {
-        using var cmd = Sql(writer, "SELECT path FROM files");
-        return ReadPaths(cmd);
+        using var cmd = Sql(writer, "SELECT path,hash,recipe FROM files");
+        using var rows = cmd.ExecuteReader();
+        var files = new Dictionary<string, (string Hash, string Recipe)>(StringComparer.Ordinal);
+        while (rows.Read())
+            files.Add(rows.GetString(0), (rows.GetString(1), rows.GetString(2)));
+        return files;
     }
 
     private static string[] ReadPaths(SqliteCommand cmd)
@@ -166,71 +199,84 @@ internal sealed class Store : IDisposable
             cmd.ExecuteNonQuery();
         }
         tx.Commit();
+        historyDirty = true;
     }
 
-    public void Replace(string path, string recipe, Document? document, Chunk[] chunks)
+    public void ReplaceFiles(string recipe, IReadOnlyList<(string Path, string? Hash, Chunk[] Chunks)> files)
     {
+        if (files.Count == 0)
+            return;
+        if (files.Count >= 4 && files.Sum(file => file.Chunks.Length) >= 16)
+        {
+            ReplaceFilesSet(recipe, files);
+            return;
+        }
         using var tx = writer.BeginTransaction();
-        var previous = OldEmbeddings(path, tx);
-        if (document is null)
-        {
-            using var remove = Sql(writer, "DELETE FROM files WHERE path=$path", tx, ("$path", path));
-            remove.ExecuteNonQuery();
-        }
-        else
-        {
-            using var upsert = Sql(writer, """
-                INSERT INTO files(path,hash,recipe) VALUES($path,$hash,$recipe)
-                ON CONFLICT(path) DO UPDATE SET hash=excluded.hash, recipe=excluded.recipe;
-                DELETE FROM chunks WHERE path=$path;
-                """, tx, ("$path", path), ("$hash", document.Hash), ("$recipe", recipe));
-            upsert.ExecuteNonQuery();
-            AddChunks(path, chunks, tx);
-        }
-        using var prune = Sql(writer, """
-            DELETE FROM vectors WHERE rowid=$id AND NOT EXISTS (SELECT 1 FROM chunks WHERE embedding=$id)
-            """, tx, ("$id", 0L));
-        foreach (var id in previous)
-        {
-            prune.Parameters[0].Value = id;
-            prune.ExecuteNonQuery();
-        }
-        tx.Commit();
-    }
-
-    private List<long> OldEmbeddings(string path, SqliteTransaction tx)
-    {
-        using var cmd = Sql(writer, "SELECT DISTINCT embedding FROM chunks WHERE path=$path", tx, ("$path", path));
-        using var rows = cmd.ExecuteReader();
-        var ids = new List<long>();
-        while (rows.Read())
-            ids.Add(rows.GetInt64(0));
-        return ids;
-    }
-
-    private void AddChunks(string path, Chunk[] chunks, SqliteTransaction tx)
-    {
+        using var old = Sql(writer, "SELECT embedding FROM chunks WHERE path=$path", tx, ("$path", ""));
+        using var remove = Sql(writer, "DELETE FROM files WHERE path=$path", tx, ("$path", ""));
+        using var upsert = Sql(writer, """
+            INSERT INTO files(path,hash,recipe) VALUES($path,$hash,$recipe)
+            ON CONFLICT(path) DO UPDATE SET hash=excluded.hash, recipe=excluded.recipe;
+            DELETE FROM chunks WHERE path=$path;
+            """, tx, ("$path", ""), ("$hash", ""), ("$recipe", recipe));
         using var add = Sql(writer, """
             INSERT INTO chunks
             SELECT $path, id, $start, $end, $first, $last FROM embeddings WHERE hash=$hash
             RETURNING embedding;
-            """, tx, ("$path", path), ("$start", 0), ("$end", 0), ("$first", 0), ("$last", 0), ("$hash", ""));
+            """, tx, ("$path", ""), ("$start", 0), ("$end", 0), ("$first", 0), ("$last", 0), ("$hash", ""));
         using var activate = Sql(writer, """
             INSERT INTO vectors(rowid,vector)
             SELECT id,vector FROM embeddings
             WHERE id=$id AND NOT EXISTS (SELECT 1 FROM vectors WHERE rowid=$id)
             """, tx, ("$id", 0L));
-        foreach (var chunk in chunks)
+        using var prune = Sql(writer, """
+            DELETE FROM vectors WHERE rowid=$id AND NOT EXISTS (SELECT 1 FROM chunks WHERE embedding=$id)
+            """, tx, ("$id", 0L));
+
+        var previous = new HashSet<long>();
+        var activated = new HashSet<long>();
+        foreach (var (path, hash, chunks) in files)
         {
-            add.Parameters[1].Value = chunk.StartOffset;
-            add.Parameters[2].Value = chunk.EndOffset;
-            add.Parameters[3].Value = chunk.StartLine;
-            add.Parameters[4].Value = chunk.EndLine;
-            add.Parameters[5].Value = chunk.Hash;
-            activate.Parameters[0].Value = add.ExecuteScalar()
-                ?? throw new InvalidOperationException($"Missing cached embedding for {path}:{chunk.StartLine}.");
-            activate.ExecuteNonQuery();
+            old.Parameters[0].Value = path;
+            using (var rows = old.ExecuteReader())
+                while (rows.Read())
+                    previous.Add(rows.GetInt64(0));
+
+            if (hash is null)
+            {
+                remove.Parameters[0].Value = path;
+                remove.ExecuteNonQuery();
+                continue;
+            }
+
+            upsert.Parameters[0].Value = path;
+            upsert.Parameters[1].Value = hash;
+            upsert.ExecuteNonQuery();
+            add.Parameters[0].Value = path;
+            foreach (var chunk in chunks)
+            {
+                add.Parameters[1].Value = chunk.StartOffset;
+                add.Parameters[2].Value = chunk.EndOffset;
+                add.Parameters[3].Value = chunk.StartLine;
+                add.Parameters[4].Value = chunk.EndLine;
+                add.Parameters[5].Value = chunk.Hash;
+                var id = (long?)add.ExecuteScalar()
+                    ?? throw new InvalidOperationException($"Missing cached embedding for {path}:{chunk.StartLine}.");
+                if (!activated.Add(id))
+                    continue;
+                activate.Parameters[0].Value = id;
+                activate.ExecuteNonQuery();
+            }
         }
+
+        foreach (var id in previous)
+        {
+            prune.Parameters[0].Value = id;
+            prune.ExecuteNonQuery();
+        }
+        UpdateEmbeddingHistory(tx, activated, previous);
+        CommitIndex(tx);
+        historyDirty |= previous.Count != 0;
     }
 
     public void TrainIfReady()
@@ -247,59 +293,54 @@ internal sealed class Store : IDisposable
         var options = FormattableString.Invariant($$"""{"nbucket":{{buckets}},"distance":"cos","quantizer":"none"}""");
         using var tx = writer.BeginTransaction();
         using var train = Sql(writer, """
+            WITH sample AS MATERIALIZED (
+                SELECT rowid AS id FROM vectors ORDER BY random() LIMIT $sample
+            )
             INSERT INTO vectors(cmd,arg)
-            SELECT 'rebuild', vec1_train(vector,$options)
-            FROM (SELECT vector FROM vectors ORDER BY random() LIMIT $sample)
+            SELECT 'rebuild', vec1_train(e.vector,$options)
+            FROM sample CROSS JOIN embeddings e ON e.id=sample.id
             """, tx, ("$options", options), ("$sample", sample));
         train.ExecuteNonQuery();
         SetMeta("mode", "ann", tx);
-        tx.Commit();
+        CommitIndex(tx);
         Console.Error.WriteLine($"mvec: trained Vec1 ANN ({size} live vectors; {buckets} buckets, {sample} training vectors)");
     }
 
-    public SearchReply Search(byte[] vector, int k, string? requestedMode)
+    private SearchReply SearchSnapshot(byte[] vector, int k, string? requestedMode, bool includeText)
     {
-        lock (readGate)
+        using var tx = reader.BeginTransaction(deferred: true);
+        var trained = Meta(reader, "mode", tx) == "ann";
+        var ann = trained && requestedMode != "exact";
+        var mode = ann ? "ann" : "exact";
+        var budget = ann ? k * search.Candidates : k;
+        // The unquantized IVF index is exact when searched across all its buckets.
+        var probe = ann && search.Probe < 1 ? search.Probe : MaxBuckets;
+        using var cmd = Sql(reader, includeText ? ReadHits : LocateHits, tx,
+            ("$vector", vector), ("$opts", 0), ("$k", k));
+        var hits = new List<SearchHit>(k);
+        long? available = null;
+        while (true)
         {
-            using var tx = reader.BeginTransaction(deferred: true);
-            var trained = Meta(reader, "mode", tx) == "ann";
-            var ann = trained && requestedMode != "exact";
-            var mode = ann ? "ann" : "exact";
-            var budget = ann ? k * search.Candidates : k;
-            // Vec1 interprets 1.0 as one absolute bucket, not 100%.
-            var probe = search.Probe == 1 ? MaxBuckets : search.Probe;
-            while (true)
-            {
-                var opts = FormattableString.Invariant($$"""{"K":{{budget}},"nprobe":{{probe}}}""");
-                var candidates = trained && !ann
-                    ? "SELECT rowid, vec1_cos_distance($vector,vector) AS d FROM vectors ORDER BY d,rowid LIMIT $budget"
-                    : "SELECT rowid, distance AS d FROM vectors($vector,$opts)";
-                using var cmd = Sql(reader, $$"""
-                    WITH nearest AS MATERIALIZED ({{candidates}}),
-                    ranked AS (
-                        SELECT c.path,e.text,c.start_offset,c.end_offset,c.start_line,c.end_line,n.d,
-                            row_number() OVER (PARTITION BY c.path ORDER BY n.d,c.start_offset) AS rank
-                        FROM nearest n JOIN chunks c ON c.embedding=n.rowid
-                        JOIN embeddings e ON e.id=n.rowid
-                    )
-                    SELECT path,text,start_offset,end_offset,start_line,end_line,d
-                    FROM ranked WHERE rank=1 ORDER BY d,path LIMIT $k
-                    """, tx, ("$vector", vector), ("$opts", opts), ("$budget", budget), ("$k", k));
-                using var rows = cmd.ExecuteReader();
-                var hits = new List<SearchHit>();
-                while (rows.Read())
-                    hits.Add(new(rows.GetString(0), Math.Clamp(1 - rows.GetDouble(6), -1, 1),
-                        rows.GetString(1), rows.GetInt32(2), rows.GetInt32(3), rows.GetInt32(4), rows.GetInt32(5)));
+            cmd.Parameters[1].Value = trained
+                ? FormattableString.Invariant($$"""{"K":{{budget}},"nprobe":{{probe}}}""")
+                : budget;
+            using var rows = cmd.ExecuteReader();
+            hits.Clear();
+            while (rows.Read())
+                hits.Add(new(rows.GetString(0), Math.Clamp(1 - rows.GetDouble(6), -1, 1),
+                    rows.GetString(1), rows.GetInt32(2), rows.GetInt32(3), rows.GetInt32(4), rows.GetInt32(5)));
 
-                if (hits.Count == k || ann || budget == 33_554_432)
-                    return new(mode, hits.ToArray());
-                rows.Close();
+            if (hits.Count == k || ann || budget == MaxCandidates)
+                return new(mode, hits.ToArray());
+            rows.Close();
+            if (available is null)
+            {
                 using var count = Sql(reader, "SELECT count(*) FROM vectors", tx);
-                var available = (long)count.ExecuteScalar()!;
-                if (available <= budget)
-                    return new(mode, hits.ToArray());
-                budget = (int)Math.Min(Math.Min(available, budget * 2L), 33_554_432);
+                available = (long)count.ExecuteScalar()!;
             }
+            if (available <= budget)
+                return new(mode, hits.ToArray());
+            budget = (int)Math.Min(Math.Min(available.Value, budget * 2L), MaxCandidates);
         }
     }
 

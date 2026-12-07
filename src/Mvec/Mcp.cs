@@ -8,6 +8,7 @@ namespace Mvec;
 internal static class Mcp
 {
     private const string Version = "2025-11-25";
+    private const int MaxToolCalls = 8;
     private const string Tools = """
         {"tools":[
           {"name":"mvec_search","description":"Find project files by semantic relevance.","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"top_k":{"type":"integer","minimum":1,"maximum":100},"mode":{"enum":["exact","ann"]}},"required":["query"]}},
@@ -18,6 +19,7 @@ internal static class Mcp
 
     public static async Task RunAsync(Project project, bool compact, CancellationToken ct)
     {
+        var pending = new List<Task>(MaxToolCalls);
         while (await Console.In.ReadLineAsync(ct) is { } line)
         {
             JsonDocument doc;
@@ -37,15 +39,28 @@ internal static class Mcp
                 if (!message.TryGetProperty("id", out var id))
                     continue;
                 TryProperty(message, "params", out var parameters);
+                var name = method.GetString();
+                if (name == "tools/call")
+                {
+                    pending.RemoveAll(static task => task.IsCompletedSuccessfully);
+                    if (pending.Count == MaxToolCalls)
+                    {
+                        var completed = await Task.WhenAny(pending);
+                        await completed;
+                        pending.Remove(completed);
+                    }
+                    var args = parameters.ValueKind == JsonValueKind.Undefined ? default : parameters.Clone();
+                    pending.Add(ReplyToToolAsync(project, id.Clone(), args, compact, ct));
+                    continue;
+                }
 
                 try
                 {
-                    var result = method.GetString() switch
+                    var result = name switch
                     {
                         "initialize" => Initialize(parameters),
                         "ping" => "{}",
                         "tools/list" => Tools,
-                        "tools/call" => await CallAsync(project, parameters, compact, ct),
                         _ => null
                     };
                     if (result is null)
@@ -59,6 +74,17 @@ internal static class Mcp
                 }
             }
         }
+        await Task.WhenAll(pending);
+    }
+
+    private static async Task ReplyToToolAsync(Project project, JsonElement id, JsonElement parameters,
+        bool compact, CancellationToken ct)
+    {
+        try { await CallAsync(project, id, parameters, compact, ct); }
+        catch (Exception ex) when (ex is JsonException or ArgumentException or InvalidOperationException)
+        {
+            Write(id, "error", Error(-32602, "Invalid params"));
+        }
     }
 
     private static string Initialize(JsonElement parameters)
@@ -68,9 +94,11 @@ internal static class Mcp
         return $$$"""{"protocolVersion":"{{{selected}}}","capabilities":{"tools":{}},"serverInfo":{"name":"mvec","version":"0.1.0"}}""";
     }
 
-    private static async Task<string> CallAsync(Project project, JsonElement parameters, bool compact, CancellationToken ct)
+    private static async Task CallAsync(Project project, JsonElement id, JsonElement parameters, bool compact, CancellationToken ct)
     {
-        var name = parameters.GetProperty("name").GetString();
+        if (!TryProperty(parameters, "name", out var tool) || tool.ValueKind != JsonValueKind.String)
+            throw new ArgumentException("Expected a tool name.");
+        var name = tool.GetString();
         TryProperty(parameters, "arguments", out var args);
         var method = name switch
         {
@@ -83,7 +111,14 @@ internal static class Mcp
         using var trace = TelemetryTrace.Start("client", method, "mcp");
         var request = args.ValueKind == JsonValueKind.Undefined
             ? new Request(method)
-            : (args.Deserialize(Wire.Default.Request) ?? throw new JsonException()) with { Method = method, RequestId = null, Client = null };
+            : args.Deserialize(Wire.Default.Request) ?? throw new JsonException();
+        request = request with
+        {
+            Method = method,
+            LocationsOnly = compact && method == "search" ? true : null,
+            RequestId = null,
+            Client = null
+        };
         Reply response;
         try { response = await Ipc.CallAsync(project, request, ct, trace); }
         catch (IOException ex) { response = Reply.Fail("daemon_unavailable", ex.Message); }
@@ -102,9 +137,9 @@ internal static class Mcp
             writer.WriteEndArray();
             writer.WriteEndObject();
         });
+        Write(id, "result", content);
         trace?.Phase("render", rendering);
         trace?.Complete(response);
-        return content;
     }
 
     private static string FormatContent(string method, Reply response, bool compact)

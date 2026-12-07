@@ -14,8 +14,12 @@ await new Journey(Path.GetFullPath(args[0]), Path.GetFullPath(args[1])).RunAsync
 internal sealed class Journey(string executable, string scratch)
 {
     private readonly ConcurrentDictionary<string, int> indexed = new();
+    private readonly ConcurrentDictionary<string, int> queried = new();
     private readonly ConcurrentDictionary<string, Gate> gates = new();
     private readonly ConcurrentDictionary<string, byte> failNextDocument = new();
+    private readonly ConcurrentDictionary<string, byte> failNextQuery = new();
+    private string? traceProject;
+    private string? traceDirectory;
     private int routerCalls;
     private int voyageCalls;
     private int largestBatch;
@@ -46,11 +50,15 @@ internal sealed class Journey(string executable, string scratch)
         {
             await ActivationAsync(Path.Join(working, "auto"));
             await DeferredAsync(Path.Join(working, "defer"));
+            await PartialDocumentWaveAsync(Path.Join(working, "wave"));
             await ExactAsync(Path.Join(working, "exact"));
             await ApproximateAsync(Path.Join(working, "ann"));
+            await QueryCacheAsync(Path.Join(working, "cache"));
+            await RetiredCacheAsync(Path.Join(working, "history"));
+            await TraceAsync(Path.Join(working, "trace"));
             await SummaryAsync(Path.Join(working, "oauth"), chat);
             Check(routerCalls > 0 && voyageCalls > 0 && largestBatch > 1, "both provider adapters and batching exercised");
-            Console.WriteLine("mvec journey passed: auto-start, deferred watcher updates, shared search refresh, retry on demand, shutdown flush, exact and ANN, deduplication, rename/delete, restart, isolation, summaries and MCP");
+            Console.WriteLine("mvec journey passed: auto-start, deferred refresh, shutdown flush, exact and ANN, query deduplication, bounded history, correlated telemetry, restart, isolation, summaries and MCP");
         }
         finally { Directory.Delete(working, recursive: true); }
     }
@@ -181,6 +189,26 @@ internal sealed class Journey(string executable, string scratch)
             "the next search retries and publishes failed work");
     }
 
+    private async Task PartialDocumentWaveAsync(string project)
+    {
+        await InitAsync(project, "openrouter", "exact");
+        var documents = Enumerable.Range(0, 16).Select(i => $"Wave document {i:00}").ToArray();
+        for (var i = 0; i < documents.Length; i++)
+            Write(project, $"wave-{i:00}.md", documents[i]);
+        await using var daemon = await StartDaemonAsync(project);
+        Check(failNextDocument.TryAdd(documents[0], 0), "inject one failed document request in a parallel wave");
+        var failed = await RunAsync(project, "search", "find wave documents");
+        Check(failed.Exit == 1 && Text(Parse(failed.Out).GetProperty("error"), "code") == "indexing_failed",
+            "a failed response prevents publishing the wave");
+        Check(Count(await CallAsync(project, true, "status"), "files") == 0
+            && documents.All(text => indexed[text] == 1),
+            "other HTTP batches complete but no file is published");
+        var result = await SearchAsync(project, "find wave documents", documents.Length);
+        Check(result.GetProperty("hits").GetArrayLength() == documents.Length
+            && documents.Count(text => indexed[text] == 2) == 8,
+            "retry uses persisted successful responses and fetches only the failed batch");
+    }
+
     private async Task ExactAsync(string project)
     {
         await InitAsync(project, "openrouter", "exact");
@@ -282,6 +310,13 @@ internal sealed class Journey(string executable, string scratch)
                 Check(Text(fresh, "cache") == "generated" && Text(fresh, "summary") == "A concise OAuth summary."
                     && Text(cached, "cache") == "exact" && fixture.Summaries == 1 && fixture.Refreshes == 1,
                     "configured model uses a refreshed OAuth credential and only a completed stream is cached");
+                Write(projectPath, "copied-summary.txt", Summary);
+                var copied = await CallAsync(projectPath, true, "summary", "copied-summary.txt", "--cache-only");
+                Write(projectPath, "copied-summary.txt", Summary + "!");
+                var copiedMinor = await CallAsync(projectPath, true, "summary", "copied-summary.txt", "--cache-only");
+                Check(Text(copied, "cache") == "exact" && Text(copiedMinor, "cache") == "small_change"
+                    && fixture.Summaries == 1, "an exact content hit at a new path establishes the baseline for later edits");
+                File.Delete(Path.Join(projectPath, "copied-summary.txt"));
                 Write(projectPath, "summary.txt", Summary + "!");
                 var minor = await CallAsync(projectPath, true, "summary", "summary.txt");
                 Check(Text(minor, "cache") == "small_change" && Text(minor, "summary_hash") != Text(minor, "document_hash")
@@ -338,7 +373,120 @@ internal sealed class Journey(string executable, string scratch)
             "ANN model survives restart before the deferred pass");
     }
 
-    private async Task InitAsync(string project, string provider, string mode, int reconcileSeconds = 300)
+    private async Task QueryCacheAsync(string project)
+    {
+        const string same = "QUERYSHARE shared query in the CLI and MCP";
+        const string second = "LRU second query";
+        const string third = "LRU third query";
+        const string failure = "Retry a failed query embedding";
+        await InitAsync(project, "openrouter", "exact", queryCacheEntries: 2);
+        Write(project, "one.md", "A codebase with a reusable index.");
+        await using var daemon = await StartDaemonAsync(project);
+        await SearchAsync(project, "Prime document index", 1);
+        await using (var gate = Hold("QUERYSHARE"))
+        {
+            var requests = Enumerable.Range(0, 6).Select(_ => SearchAsync(project, same, 1)).ToArray();
+            await gate.Arrived.Task.WaitAsync(TimeSpan.FromSeconds(15));
+            gate.Release();
+            Check((await Task.WhenAll(requests)).All(r => Hits(r).Length == 1) && queried[same] == 1,
+                "concurrent identical searches share one query embedding");
+        }
+        await SearchAsync(project, second, 1);
+        await SearchAsync(project, same, 2, "exact");
+        await SearchAsync(project, third, 1);
+        await SearchAsync(project, second, 1);
+        Check(queried[same] == 1 && queried[second] == 2, "query cache reuses exact text and evicts the least recently used entry");
+        Check(failNextQuery.TryAdd(failure, 0), "inject a one-shot query-provider failure");
+        await CallAsync(project, false, "search", failure);
+        await SearchAsync(project, failure, 1);
+        Check(queried[failure] == 2, "provider failures do not enter the query cache");
+        await PipelinedMcpAsync(project);
+    }
+
+    private async Task PipelinedMcpAsync(string project)
+    {
+        await using var slow = Hold("MCP_PIPELINE");
+        using var child = Start(project, "mcp");
+        await child.StandardInput.WriteLineAsync("""{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}""");
+        Check(Count(Parse((await child.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(10)))!), "id") == 1,
+            "pipelined MCP session initialized");
+        await child.StandardInput.WriteLineAsync("""{"jsonrpc":"2.0","method":"notifications/initialized"}""");
+        await child.StandardInput.WriteLineAsync("""{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mvec_search","arguments":{"query":"MCP_PIPELINE a held query"}}}""");
+        await slow.Arrived.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        await child.StandardInput.WriteLineAsync("""{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"mvec_status"}}""");
+        var fast = Parse((await child.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(10)))!);
+        Check(Count(fast, "id") == 3 && fast.TryGetProperty("result", out _),
+            "a tool call on one MCP connection can finish while another waits on the provider");
+        slow.Release();
+        child.StandardInput.Close();
+        var search = Parse((await child.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(10)))!);
+        Check(Count(search, "id") == 2 && search.TryGetProperty("result", out _),
+            "closing input drains pending tool calls");
+        await child.WaitForExitAsync().WaitAsync(TimeSpan.FromSeconds(10));
+        Check(child.ExitCode == 0, "pipelined MCP exits when all replies are sent");
+    }
+
+    private async Task RetiredCacheAsync(string project)
+    {
+        const string reused = "Revert target with a cached document embedding";
+        await InitAsync(project, "openrouter", "exact", retiredCacheBytes: 1200);
+        await using var daemon = await StartDaemonAsync(project);
+        foreach (var text in new[] { reused, "Second retained edit", reused, "Third retained edit", "Fourth retained edit", reused })
+        {
+            Write(project, "history.md", text);
+            await WaitAsync(project, "history edit queued", HasPending);
+            Check(ChunkAt(await SearchAsync(project, "find the current version", 1), "history.md") == text,
+                "historical eviction leaves current index results intact");
+            if (text == "Third retained edit")
+                Check(indexed[reused] == 1, "recent revert reuses a stored embedding");
+        }
+        Check(indexed[reused] == 2, "older retired content is evicted and can be embedded again");
+    }
+
+    private async Task TraceAsync(string root)
+    {
+        const string privateText = "TELEMETRY_TEST_PRIVATE_PAYLOAD";
+        await InitAsync(root, "openrouter", "exact");
+        var project = new Project(root);
+        File.AppendAllText(project.ConfigPath, "\n\n[daemon]\nidle_seconds = 2\n");
+        Write(root, "telemetry.md", privateText);
+        var directory = Path.Join(project.State, "trace");
+        traceProject = root;
+        traceDirectory = directory;
+        try
+        {
+            await SearchAsync(root, privateText, 1);
+            await SearchAsync(root, privateText, 1);
+            await TestMcpAsync(root);
+            await WaitForIdleExitAsync(project);
+        }
+        finally
+        {
+            traceProject = null;
+            traceDirectory = null;
+        }
+
+        var lines = Directory.GetFiles(directory, "*.jsonl").SelectMany(File.ReadLines).ToArray();
+        Check(lines.All(line => !line.Contains(privateText, StringComparison.Ordinal)), "telemetry excludes request and document text");
+        var events = lines.Select(Parse).ToArray();
+        var searches = events.Where(e => Text(e, "event") == "daemon" && Text(e, "method") == "search").ToArray();
+        Check(searches.Length == 3 && searches.All(e =>
+        {
+            var id = Text(e, "request_id");
+            return events.Any(client => Text(client, "event") == "client" && Text(client, "request_id") == id)
+                && e.GetProperty("phases_us").TryGetProperty("sqlite_search", out _);
+        }), "CLI and MCP request IDs link to daemon phases");
+        var first = searches.Single(e => e.TryGetProperty("refresh_id", out _));
+        Check(events.Any(e => Text(e, "event") == "refresh" && Text(e, "refresh_id") == Text(first, "refresh_id"))
+            && events.Count(e => Text(e, "event") == "query_provider") == 2
+            && searches.Any(e => Text(e, "query_origin") == "cache"),
+            "shared refresh and successful query cache hits have distinct accounting");
+        Check(events.Any(e => Text(e, "event") == "startup") && events.Any(e => Text(e, "event") == "shutdown"),
+            "daemon lifecycle telemetry is available");
+    }
+
+    private async Task InitAsync(string project, string provider, string mode, int reconcileSeconds = 300,
+        int queryCacheEntries = 128, long retiredCacheBytes = 8 * 1024 * 1024)
     {
         Directory.CreateDirectory(project);
         await RunAsync(project, "init");
@@ -351,6 +499,7 @@ internal sealed class Journey(string executable, string scratch)
             query_model = "{{name}}voyage-4-lite"
             dimensions = 256
             batch_size = 8
+            query_cache_entries = {{queryCacheEntries}}
             endpoint = "{{endpoint}}"
             key_env = "MVEC_TEST_KEY_NOT_SET"
 
@@ -362,6 +511,7 @@ internal sealed class Journey(string executable, string scratch)
             [index]
             chunk_chars = 128
             reconcile_seconds = {{reconcileSeconds}}
+            retired_cache_bytes = {{retiredCacheBytes}}
 
             [summary]
             enabled = true
@@ -392,19 +542,26 @@ internal sealed class Journey(string executable, string scratch)
                 && Text(request.GetProperty("provider").GetProperty("only")[0]) == "voyageai", "OpenRouter input_type and route");
         }
 
-        if (!query)
+        if (query)
+        {
+            foreach (var text in texts)
+            {
+                queried.AddOrUpdate(text, 1, (_, calls) => calls + 1);
+                await AwaitGatesAsync(text, context.RequestAborted);
+            }
+            if (texts.Any(text => failNextQuery.TryRemove(text, out _)))
+            {
+                context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+                return;
+            }
+        }
+        else
         {
             Interlocked.Exchange(ref largestBatch, Math.Max(largestBatch, texts.Length));
             foreach (var text in texts)
             {
                 indexed.AddOrUpdate(text, 1, (_, calls) => calls + 1);
-                foreach (var (prefix, gate) in gates)
-                {
-                    if (!text.StartsWith(prefix, StringComparison.Ordinal))
-                        continue;
-                    gate.Arrived.TrySetResult();
-                    await gate.Released.Task.WaitAsync(context.RequestAborted);
-                }
+                await AwaitGatesAsync(text, context.RequestAborted);
             }
             if (texts.Any(text => failNextDocument.TryRemove(text, out _)))
             {
@@ -414,6 +571,17 @@ internal sealed class Journey(string executable, string scratch)
         }
         var data = texts.Select((text, index) => new { index, embedding = Vector(text, dimension.GetInt32()) }).Reverse();
         await context.Response.WriteAsJsonAsync(new { data });
+    }
+
+    private async Task AwaitGatesAsync(string text, CancellationToken ct)
+    {
+        foreach (var (prefix, gate) in gates)
+        {
+            if (!text.StartsWith(prefix, StringComparison.Ordinal))
+                continue;
+            gate.Arrived.TrySetResult();
+            await gate.Released.Task.WaitAsync(ct);
+        }
     }
 
     private static float[] Vector(string text, int width)
@@ -592,6 +760,8 @@ internal sealed class Journey(string executable, string scratch)
         };
         foreach (var arg in args)
             psi.ArgumentList.Add(arg);
+        if (project == traceProject)
+            psi.Environment["MVEC_TELEMETRY_DIR"] = traceDirectory;
         return Process.Start(psi)!;
     }
 

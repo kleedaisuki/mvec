@@ -151,8 +151,10 @@ internal static partial class Program
             case "status":
             case "search":
             case "summary":
+                var locationsOnly = command == "search" && (format == OutputFormat.Compact ||
+                    format == OutputFormat.Auto && !Console.IsOutputRedirected);
                 var request = new Request(command, command == "search" ? positional[0] : null, k, mode,
-                    command == "summary" ? positional[0] : null, cacheOnly);
+                    command == "summary" ? positional[0] : null, cacheOnly, LocationsOnly: locationsOnly ? true : null);
                 var response = await Ipc.CallAsync(project, request, ct, trace);
                 var rendering = trace?.Stamp() ?? 0;
                 Output.WriteCli(command, response, format, color);

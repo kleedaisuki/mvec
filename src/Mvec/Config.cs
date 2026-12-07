@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.IO.Enumeration;
 using System.Security.Cryptography;
 using System.Text;
@@ -20,8 +21,9 @@ internal sealed class Config
             ?? throw new InvalidDataException("The project configuration is empty.");
         var e = config.Embedding;
         if (e.Provider is not ("openrouter" or "voyage") || string.IsNullOrWhiteSpace(e.Model)
-            || e.Dimensions is < 1 or > 16384 || e.BatchSize is < 1 or > 128)
-            throw new InvalidDataException("Invalid [embedding] provider, model, dimensions or batch_size.");
+            || e.Dimensions is < 1 or > 16384 || e.BatchSize is < 1 or > 128
+            || e.QueryCacheEntries is < 0 or > 4096 || e.DocumentParallelism is < 1 or > 8)
+            throw new InvalidDataException("Invalid [embedding] provider, model, dimensions, batch_size, query_cache_entries or document_parallelism.");
         if (e.Url.Scheme is not ("http" or "https") || (e.Url.Scheme == "http" && !e.Url.IsLoopback)
             || (e.Provider == "openrouter" && string.IsNullOrWhiteSpace(e.Route)))
             throw new InvalidDataException("Use an HTTPS embedding endpoint (HTTP is allowed on loopback); OpenRouter requires a route.");
@@ -35,8 +37,8 @@ internal sealed class Config
             throw new InvalidDataException("Invalid [search] mode, train_min_vectors, probe or candidates.");
         var i = config.Index;
         if (i.ChunkChars is < 128 or > 16000 || i.MaxFileBytes is < 128 or > 134_217_728
-            || i.ReconcileSeconds is < 1 or > 86400)
-            throw new InvalidDataException("Invalid [index] chunk_chars, max_file_bytes or reconcile_seconds.");
+            || i.ReconcileSeconds is < 1 or > 86400 || i.RetiredCacheBytes is < 0 or > 1_073_741_824)
+            throw new InvalidDataException("Invalid [index] chunk_chars, max_file_bytes, reconcile_seconds or retired_cache_bytes.");
         if (string.IsNullOrWhiteSpace(config.Summary.Model) || config.Summary.MaxChars is < 128 or > 1_000_000
             || !(config.Summary.ChangeThreshold >= 0 && config.Summary.ChangeThreshold <= 1))
             throw new InvalidDataException("Invalid [summary] model, max_chars or change_threshold.");
@@ -52,6 +54,7 @@ internal sealed class Config
         dimensions = 1024
         route = "voyageai"
         batch_size = 32
+        document_parallelism = 4
 
         [search]
         mode = "exact"
@@ -88,6 +91,8 @@ internal sealed class EmbeddingConfig
     public string Route => ConfiguredRoute ?? (IsMongoDbModel(Model) ? "voyageai"
         : Model.StartsWith("openai/", StringComparison.Ordinal) ? "openai" : "");
     [TomlPropertyName("batch_size")] public int BatchSize { get; set; } = 32;
+    [TomlPropertyName("document_parallelism")] public int DocumentParallelism { get; set; } = 4;
+    [TomlPropertyName("query_cache_entries")] public int QueryCacheEntries { get; set; } = 128;
     [TomlPropertyName("endpoint")] public string? Endpoint { get; set; }
     [TomlPropertyName("key_env")] public string? KeyEnv { get; set; }
 
@@ -116,6 +121,7 @@ internal sealed class SearchConfig
     [TomlPropertyName("train_min_vectors")] public int TrainMinVectors { get; set; } = 5000;
     [TomlPropertyName("probe")] public double Probe { get; set; } = .10;
     [TomlPropertyName("candidates")] public int Candidates { get; set; } = 4;
+    [TomlPropertyName("overlap_query")] public bool OverlapQuery { get; set; } = true;
 }
 
 internal sealed class IndexConfig
@@ -123,6 +129,7 @@ internal sealed class IndexConfig
     [TomlPropertyName("chunk_chars")] public int ChunkChars { get; set; } = 1800;
     [TomlPropertyName("max_file_bytes")] public int MaxFileBytes { get; set; } = 2 * 1024 * 1024;
     [TomlPropertyName("reconcile_seconds")] public int ReconcileSeconds { get; set; } = 300;
+    [TomlPropertyName("retired_cache_bytes")] public long RetiredCacheBytes { get; set; } = 8 * 1024 * 1024;
     [TomlPropertyName("exclude")] public string[] Exclude { get; set; } = [];
 }
 
@@ -141,8 +148,31 @@ internal partial class ConfigToml : TomlSerializerContext;
 
 internal static class Hash
 {
-    public static string OfBytes(ReadOnlySpan<byte> bytes) => Convert.ToHexStringLower(SHA256.HashData(bytes));
-    public static string OfText(string text) => OfBytes(Encoding.UTF8.GetBytes(text));
+    public static string OfBytes(ReadOnlySpan<byte> bytes)
+    {
+        Span<byte> hash = stackalloc byte[SHA256.HashSizeInBytes];
+        SHA256.HashData(bytes, hash);
+        return Convert.ToHexStringLower(hash);
+    }
+
+    public static string OfText(string text)
+    {
+        var length = Encoding.UTF8.GetByteCount(text);
+        byte[]? rented = null;
+        Span<byte> bytes = length <= 4096 ? stackalloc byte[length]
+            : length <= 1024 * 1024 ? (rented = ArrayPool<byte>.Shared.Rent(length)).AsSpan(0, length)
+            : GC.AllocateUninitializedArray<byte>(length);
+        try
+        {
+            Encoding.UTF8.GetBytes(text, bytes);
+            return OfBytes(bytes);
+        }
+        finally
+        {
+            if (rented is not null)
+                ArrayPool<byte>.Shared.Return(rented);
+        }
+    }
 }
 
 internal sealed class Project
@@ -180,12 +210,21 @@ internal sealed class Project
 
     public bool Includes(string path, IndexConfig config)
     {
-        foreach (var component in path.Split('/'))
-        {
-            if (Excluded.Concat(config.Exclude).Any(pattern =>
-                FileSystemName.MatchesSimpleExpression(pattern, component, OperatingSystem.IsWindows())))
+        var names = path.AsSpan();
+        foreach (var range in names.Split('/'))
+            if (!IncludesComponent(names[range], config))
                 return false;
-        }
+        return true;
+    }
+
+    internal static bool IncludesComponent(ReadOnlySpan<char> name, IndexConfig config)
+    {
+        foreach (var pattern in Excluded)
+            if (FileSystemName.MatchesSimpleExpression(pattern, name, OperatingSystem.IsWindows()))
+                return false;
+        foreach (var pattern in config.Exclude)
+            if (FileSystemName.MatchesSimpleExpression(pattern, name, OperatingSystem.IsWindows()))
+                return false;
         return true;
     }
 

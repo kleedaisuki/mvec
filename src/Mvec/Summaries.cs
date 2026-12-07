@@ -4,23 +4,33 @@ internal sealed class Summaries(Project project, Config config, Store store, Cha
 {
     private readonly SemaphoreSlim generate = new(1);
 
-    public async Task<SummaryReply> GetAsync(string path, bool cacheOnly, CancellationToken ct)
+    public async Task<SummaryReply> GetAsync(string path, bool cacheOnly, CancellationToken ct, TelemetryTrace? trace = null)
     {
         var relative = project.Relative(project.Resolve(path));
         if (!project.Includes(relative, config.Index))
             throw new ArgumentException($"The file is excluded by [index]: {relative}");
 
+        var started = trace?.Stamp() ?? 0;
         await generate.WaitAsync(ct);
+        trace?.Phase("summary_wait", started);
         try
         {
+            started = trace?.Stamp() ?? 0;
             var doc = Document.Read(project, relative, config.Index.MaxFileBytes)
                 ?? throw new FileNotFoundException($"No supported text file at {relative}.");
+            trace?.Phase("summary_file_read", started);
             var settings = config.Summary;
+            started = trace?.Stamp() ?? 0;
             var saved = store.FindSummary(settings.Profile, doc.Hash, relative);
+            trace?.Phase("summary_cache_read", started);
             if (saved?.Hash == doc.Hash)
             {
                 if (!saved.AlreadyLinked)
+                {
+                    started = trace?.Stamp() ?? 0;
                     store.LinkSummary(settings.Profile, relative, saved.Hash);
+                    trace?.Phase("summary_cache_write", started);
+                }
                 return new(relative, doc.Hash, saved.Hash, saved.Text, "exact");
             }
             if (saved?.PriorSource is { } before && ChangeFraction(before, doc.Text) < settings.ChangeThreshold)
@@ -32,8 +42,13 @@ internal sealed class Summaries(Project project, Config config, Store store, Cha
             if (doc.Text.Length > settings.MaxChars)
                 throw new InvalidDataException($"Document exceeds [summary].max_chars: {relative}");
 
-            var text = await chatGpt.GenerateAsync(settings.Model, doc.Text, ct);
+            started = trace?.Stamp() ?? 0;
+            string text;
+            try { text = await chatGpt.GenerateAsync(settings.Model, doc.Text, ct); }
+            finally { trace?.Phase("summary_provider", started); }
+            started = trace?.Stamp() ?? 0;
             store.SaveSummary(settings.Profile, relative, new(doc.Hash, doc.Text, text));
+            trace?.Phase("summary_cache_write", started);
             var current = Document.Read(project, relative, config.Index.MaxFileBytes);
             return new(relative, current?.Hash, doc.Hash, text, current?.Hash == doc.Hash ? "generated" : "superseded");
         }

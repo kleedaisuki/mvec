@@ -8,8 +8,9 @@ namespace Mvec;
 internal sealed class Embeddings(HttpClient http, EmbeddingConfig config)
 {
     public int BatchSize => config.BatchSize;
+    public int DocumentParallelism => config.DocumentParallelism;
 
-    public async Task<byte[][]> GetAsync(string[] texts, bool query, CancellationToken ct)
+    public async Task<byte[][]> GetAsync(string[] texts, bool query, CancellationToken ct, TelemetryTrace? provider = null)
     {
         using var request = new HttpRequestMessage(HttpMethod.Post, config.Url);
         if (Environment.GetEnvironmentVariable(config.KeyVariable) is { Length: > 0 } key)
@@ -24,6 +25,13 @@ internal sealed class Embeddings(HttpClient http, EmbeddingConfig config)
             : JsonContent.Create(new RouterRequest(model, texts, config.Dimensions, new([config.Route]),
                 config.UsesVoyageInputType ? query ? "search_query" : "search_document" : null),
                 Wire.Default.RouterRequest);
+        if (query)
+            provider?.Count("query_provider_inputs", texts.Length);
+        else if (provider is not null)
+        {
+            provider.Count("document_batches", 1);
+            provider.Count("document_inputs", texts.Length);
+        }
         using var response = await http.SendAsync(request, ct);
         if (!response.IsSuccessStatusCode)
             throw new HttpRequestException($"{config.Provider} embedding request returned HTTP {(int)response.StatusCode}.",
