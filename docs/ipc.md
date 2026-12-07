@@ -27,6 +27,7 @@ requests. Requests do not include a project ID; the endpoint selects the project
 ```json
 {"method":"search","query":"Where is native IR lowering implemented?","top_k":10}
 {"method":"search","query":"Where is native IR lowering implemented?","mode":"exact"}
+{"method":"search","query":"Where is native IR lowering implemented?","consistency":"snapshot"}
 {"method":"status"}
 {"method":"summary","path":"docs/design.md","cache_only":true}
 {"method":"summary","path":"docs/design.md"}
@@ -36,14 +37,26 @@ Successful replies are `{"ok":true,"result":...}`. Unsuccessful replies are
 `{"ok":false,"error":{"code":"...","message":"..."}}`. Clients should branch on
 `ok` and `error.code`, not parse diagnostic messages.
 
+Search clients that only need scores and locations can set
+`"locations_only":true`. The response uses the same shape with an empty
+`chunk` on each hit. Ordinary search keeps the original chunk text.
+
 ## Search results
 
-A valid search waits for an index update before querying committed rows. The
-update processes paths observed by the watcher at the start of the pass and
-performs a reconciliation if due, including on the daemon's first update.
-Concurrent searches can share an update. If the refresh fails, the request
-returns `indexing_failed`; committed data stays available for a later search,
-which retries the remaining work.
+A valid search triggers any due update. With `consistency:"fresh"` (the
+project default), it waits for the pass that takes the pending watcher paths,
+including any reconciliation due at that point. Concurrent searches can
+share that pass. A failed refresh returns `indexing_failed` and leaves work
+pending for a later trigger.
+
+With `consistency:"snapshot"`, the request waits for the first successful
+reconciliation after daemon startup. Thereafter it triggers the same update
+but retrieves the latest SQLite view available when ranking starts. An update
+can commit several groups, so this may include a prefix of that update's
+commits. A detached refresh failure is visible in status and telemetry;
+snapshot search can continue reading committed data. Both modes use the same
+ranking rules and result schema. A missing consistency uses
+`[search].consistency`, which defaults to `fresh`.
 
 ```json
 {
@@ -80,7 +93,7 @@ distinct paths. An untrained ANN project returns exact hits and reports
 
 Status reports `files`, `chunks`, active `vectors`, current `mode`, the
 native `vec1` build information, `initial_scan_complete`, `busy`,
-`pending_paths` and `last_error` when present. `busy` reports an active update;
+`pending_paths` and `last_error` when present. `busy` reports a queued or active update;
 `pending_paths` counts paths waiting to be processed. An initial or recovery
 scan can still be due with zero pending paths. Status and summary requests do
 not start an index update.
@@ -95,7 +108,9 @@ decide whether to request a newer summary. An absent current file omits
 
 MCP uses newline-delimited JSON-RPC stdio with the `2025-11-25` initialize
 handshake and accepts the earlier wire-compatible revisions. Tool calls forward
-to the same local endpoint as the CLI.
+to the same local endpoint as the CLI. One MCP connection can run up to eight
+tool calls concurrently; clients match responses by their JSON-RPC IDs. Stdin
+EOF drains accepted tool calls before the adapter exits.
 
 Presentation is client-side. Interactive CLI search shows locations and
 scores by default; redirected CLI output and default MCP tool content retain

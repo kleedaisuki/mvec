@@ -24,12 +24,21 @@ mvec status
 
 Run commands from the project (or anywhere with `--project DIR`). The first
 search, status or summary request launches the project's daemon if needed.
-Search waits for the pending index update before retrieving hits. The first
-update after startup also reconciles changes made while the daemon was offline.
-Between searches, the watcher records changed paths without embedding their
-contents, so several saves can collapse into a single update. Concurrent
-searches share index work; each search still embeds its own query. Status and
-summary requests do not start an index update.
+Search defaults to `fresh`: wait for the pending index update before
+retrieving hits. The first update after startup also reconciles changes made
+while the daemon was offline. The watcher records changed paths between
+searches; concurrent requests share index work. Identical queries can share
+an embedding request and an in-flight ranking, or reuse their cached results
+for the current committed index revision. Status and summary leave index
+work pending.
+
+For multiple agents exploring while others edit, use
+`mvec search "where is the parser?" --consistency snapshot` or pass
+`"consistency":"snapshot"` to `mvec_search`. Once initialized, the daemon
+starts any due refresh and searches a complete committed SQLite view without
+waiting for document embeddings. Results can refer to an earlier saved
+version; use `fresh` after writing or prior to acting on a location that must
+reflect recent edits. See the [concurrent-agent execution model and benchmark](docs/performance-mixed.md).
 
 After 15 minutes without client activity by default, the daemon attempts a
 final update before exiting. Like a graceful foreground stop, it requests
@@ -43,6 +52,8 @@ before the first index command. Diagnostics from the latest background run
 are in `.mvec/daemon.log`. Use `mvec serve` for foreground diagnostics or to
 keep the watcher and local endpoint open between searches. Use local storage:
 only the daemon opens the SQLite database, which uses WAL shared memory.
+Set `MVEC_TELEMETRY_DIR="$PWD/.mvec/telemetry"` before starting the daemon and
+clients for [local request traces](docs/telemetry.md).
 
 ### Output formats
 
@@ -68,10 +79,17 @@ out of version control.
 | | `query_model` | Optional, defaults to the document model. Distinct models are accepted only within the compatible general-purpose Voyage 4 family, at the same dimension. |
 | | `route`, `key_env` | OpenRouter upstream slug (pinned). Secrets come from `OPENROUTER_API_KEY` or `VOYAGE_API_KEY`; override the variable name with `key_env`. |
 | | `batch_size`, `endpoint` | Maximum inputs per embedding request. An optional HTTPS endpoint overrides the provider URL; loopback HTTP is supported for local testing. |
+| | `document_parallelism` | Concurrent document batches (4 by default); use 1 for providers requiring serial submissions. |
+| | `query_cache_entries` | Up to 128 recent exact-query vectors per daemon by default, also capped at 2 MiB of payload and five minutes per entry. Set 0 to use the provider on each search. |
 | `search` | `mode`, `train_min_vectors` | `exact` (default) or `ann`. An ANN project uses exact results until its first trained index is committed. |
 | | `probe`, `candidates` | Fraction of ANN buckets to probe and candidate multiplier. Larger values trade CPU for recall; request `--mode exact` to bypass ANN. |
+| | `consistency` | `fresh` (default) waits for the pending update. `snapshot` triggers the update but reads committed rows immediately after initialization. Override per search via CLI or MCP. |
+| | `overlap_query` | Start a query embedding while documents are refreshed (default true). Set false to send the query only after a successful refresh. |
+| | `mmap_bytes` | Optional SQLite memory-map window per ranking reader, from 0 (default) to 268435456 bytes. Useful for dense searches on reliable local storage. |
 | `index` | `chunk_chars`, `max_file_bytes`, `reconcile_seconds` | Target characters per chunk, per-file byte limit, and elapsed time after which the next index update does a recovery scan. The interval itself starts no work. |
+| | `chunking` | `line` (default) keeps canonical line-based boundaries. `stable` reuses identical decoded text around local edits and rebases chunk locations. It keeps existing unchanged indexes and can produce different chunk boundaries on edited files. |
 | | `exclude` | Extra basename patterns (`*` and `?`) matched against any path component. |
+| | `retired_cache_bytes` | Inactive embedding payload retained for recent rewrites and reverts (8 MiB by default); active vectors remain searchable regardless of this budget. |
 | `summary` | `enabled`, `model` | Off by default. Set an account-available ChatGPT model slug; see `mvec models`. |
 | | `change_threshold`, `max_chars` | Fraction of changed text that triggers regeneration on request, and summary input size limit. |
 
@@ -171,4 +189,8 @@ dotnet run --project tests/Mvec.Journey -c Release -- "$PWD/.temp/publish/mvec" 
 On Windows pass the absolute path to `mvec.exe`. The journey runs the
 published daemon and clients against loopback providers: no accounts, keys,
 or paid requests are needed. GitHub Actions runs the same journey on Linux,
-Windows and macOS. See [architecture notes](docs/architecture.md).
+Windows and macOS. See [architecture notes](docs/architecture.md),
+[benchmark commands](benchmarks/README.md), and the
+[measured performance comparison](docs/performance.md), including
+[large local source corpora](docs/performance-real-corpora.md) and
+[incremental edits](docs/performance-incremental.md).

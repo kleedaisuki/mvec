@@ -5,7 +5,7 @@ filesystem events -> pending work
                            |
                            v
 search or graceful exit -> index update -> document embeddings -> SQLite/Vec1
-search: wait for index update -> query embedding -> committed SQLite/Vec1 hits
+search: index update + query embedding -> committed SQLite/Vec1 hits
 
 summary request -> versioned SQLite cache -> Responses API only on miss
 ```
@@ -17,16 +17,39 @@ summary request -> versioned SQLite cache -> Responses API only on miss
   interval make a full filesystem reconciliation due at the next update.
   [`FileSystemWatcher`](https://learn.microsoft.com/en-us/dotnet/api/system.io.filesystemwatcher#remarks)
   may report several events for a single operation or drop events on overflow.
-- A valid search triggers an index update and waits for it before reading hits.
-  A pass takes the paths observed by the watcher at its start, plus a full
-  scan when reconciliation is due. A notification from a concurrent write can
-  arrive after the pass starts, even if the caller issued the search after the
-  write. These paths remain pending for a subsequent pass rather than keeping
-  the current pass open. Concurrent searches can share an update. Refresh
-  failures preserve committed data and leave work for the next trigger. With
-  no pending work or reconciliation, searches only need their query embedding
-  and a committed read snapshot. Status and summary requests leave index work
-  pending.
+- A valid search triggers an index update if work is due. The state machine
+  permits one running pass and one queued successor. A pass takes the watcher
+  paths available when it starts; events delivered afterward remain pending.
+  The default `fresh` search waits for the assigned pass. After the daemon's
+  first successful reconciliation, explicit `snapshot` search returns a
+  consistent committed SQLite view while the writer progresses. A pass
+  started solely by snapshot search can collect paths for up to 12 ms from
+  its original trigger; a fresh search or shutdown releases that window.
+  Refresh failures preserve committed data and leave work for the next
+  trigger. See the [mixed-workload model and measurements](performance-mixed.md).
+- Indexing keeps one SQLite writer and overlaps adjacent file groups. The
+  document request window refills on individual completions, and the next
+  group's HTTP calls start while the current group publishes verified files.
+  At most two staged groups are retained. The per-file revision check still
+  runs before publication. Large groups derive vector membership from staged
+  references and the ordinary chunk index, then apply those changes in the
+  same SQLite transaction as the file and chunk updates.
+- The query input is independent of the indexed snapshot. Its embedding can
+  run in parallel with a document refresh. Ranking begins once the query vector
+  is ready and the chosen consistency mode permits it. Similar queries are not interchangeable: the daemon only reuses an
+  exact-text vector in the current embedding configuration. Identical
+  in-flight requests share one provider operation. The process-local LRU
+  retains bounded query and vector bytes; failures are not cached.
+- Repeated or shared vectors can also reuse a ranked response for the same
+  committed index revision, mode, result limit and projection. Matching
+  requests can also share an in-flight ranking without holding another reader
+  lease. The response
+  cache holds up to 32 entries and 2 MiB of accounted payload. The writer
+  uses a [sequence-counter pattern](https://docs.kernel.org/locking/seqlock.html)
+  around SQLite commits that affect ranking. During a commit, readers still
+  use their normal [WAL snapshots](https://www.sqlite.org/isolation.html);
+  they simply skip cache reuse and population. No cache entries persist
+  beyond the daemon process.
 - CLI and MCP try the existing local endpoint first. On a miss, a separate
   launch lock coalesces concurrent starts without transferring index ownership
   to the client. The client starts the same binary with private stdio and, on
@@ -50,24 +73,53 @@ summary request -> versioned SQLite cache -> Responses API only on miss
   index identity and does not change the embedding cache's identity. Recheck
   file SHA-256 after the provider round trip. A result for an outdated input
   can populate the content cache, but must not replace the path's index.
+- Reconciliation loads the known hashes and chunk recipes in one SQLite
+  read. It still hashes the original file bytes, including files whose
+  size and modification time stayed the same, but only decodes changed
+  documents. Directory enumeration filters basenames before constructing
+  full paths. Changed content is staged in bounded groups, submits at most
+  `document_parallelism` requests at a time, and rechecks file versions
+  before grouped commits. The full decoded file is released after its
+  chunks are staged.
+- The default partition keeps line-based boundaries. Opt-in stable
+  chunking verifies the unchanged portions of the prior layout, rebases
+  positions against the new text, and rechunks the edited window. It can
+  inherit a same-content layout from a renamed path. The file hash and
+  later verification always cover the complete file version.
 - Only embeddings referenced by a committed chunk are in the searchable Vec1
   table. The historical content cache is separate so a later rename, copy or
   revert can reuse an embedding. File version, locations, and live vector
-  membership change in one transaction. Historical caches currently have no
-  eviction policy; deletion removes search results, not the cached contents.
-- The maintenance writer and a separate long-lived read connection use
+  membership change in the same transaction, grouped across staged files.
+  Existing references are spliced by position and content rather than
+  rewritten for unchanged chunks. An embedding-cached rename publishes
+  both paths in the same file group so their live vectors stay in place.
+  Inactive embedding payload has its own byte budget. An index pass keeps
+  the newest retired versions within that budget; the active index is
+  independent. Fresh databases use incremental vacuum to reclaim excess free
+  pages. Existing databases reuse freed pages within the existing file.
+- The maintenance writer and ranking readers use
   [SQLite WAL](https://www.sqlite.org/wal.html). The query HTTP call is outside
-  any transaction; the committed SQL snapshot begins after it returns. The
-  dedicated read connection serializes SQLite calls, not remote requests. A
-  file can change immediately after the final hash read (the filesystem and
-  SQLite do not share a transaction); subsequent watcher events reconcile it.
+  any transaction; each ranking uses one committed SQL snapshot from candidate
+  selection through materializing result text. Rankings lease at most four
+  connections and release the lease before IPC serialization. The primary
+  connection is also the control reader for status and summaries. Overflow
+  readers open lazily and use 512 KiB pager targets. Optional per-reader
+  mapping (`search.mmap_bytes`) leaves the write path unchanged; mappings
+  refer to shared, reclaimable file pages, not separate copies of the vectors
+  in the managed heap. A file can change immediately after the final hash
+  read (the filesystem and SQLite do not share a transaction); subsequent
+  watcher events reconcile it.
 - [Vec1](https://sqlite.org/vec1doc.html) supports packed flat exact search
   and trained inverted-file (IVF) search. mvec uses full-precision cosine
   comparison in both modes, with IVF partition pruning for ANN. A search-driven
   update trains the initial model once when configured and large enough, using
   a bounded sample. Exit flushes update the vectors without training a new
   model. Changes to the vectors after training are incremental.
-  Exact remains the default. [The Faiss vector search library](https://arxiv.org/abs/2401.08281)
+  Exact remains the default. Explicit exact search against a trained index
+  visits every IVF bucket through Vec1's packed path, without quantization.
+  Equal-score candidates at a native cutoff can belong to any of the tied
+  rows. Only selected hits load their preview text; compact clients request
+  locations and scores without text. [The Faiss vector search library](https://arxiv.org/abs/2401.08281)
   explains the same IVF recall/work trade-off and the additional loss from
   quantization. We do not quantize by default or add a separate ANN service:
   the Vec1 index and its update transactions share the authoritative database.
