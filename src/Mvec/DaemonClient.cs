@@ -16,6 +16,7 @@ internal static class DaemonClient
         startup.CancelAfter(TimeSpan.FromSeconds(12));
         FileStream? launch = null;
         Process? child = null;
+        var retryDelay = 2;
         try
         {
             while (true)
@@ -38,9 +39,13 @@ internal static class DaemonClient
                 // index lock, including when started explicitly in the foreground.
                 launch ??= DaemonLock.TryAcquire(project, "launch.lock");
                 if (launch is not null && child is null && CanLaunch(project))
+                {
                     child = Start(project);
+                    retryDelay = 2;
+                }
 
-                await Task.Delay(40, token);
+                await Task.Delay(retryDelay, token);
+                retryDelay = Math.Min(40, retryDelay * 2);
             }
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
