@@ -1,5 +1,10 @@
 bin/
 obj/
+/build/
+/.cache/clangd/
+/.vscode/settings.json
+CMakeUserPresets.json
+compile_commands.json
 .temp/
 .mvec/
 .env
