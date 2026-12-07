@@ -10,26 +10,45 @@ internal static class Ipc
 {
     internal const string Reloading = "daemon_reloading";
 
-    public static async Task<Reply> CallAsync(Project project, Request request, CancellationToken ct)
+    public static async Task<Reply> CallAsync(Project project, Request request, CancellationToken ct, TelemetryTrace? trace = null)
     {
-        for (var retries = 0; ; retries++)
+        if (trace is not null)
+            request = request with { RequestId = trace.RequestId, Client = trace.Client };
+        try
         {
-            var reply = await ExchangeAsync(project, request, ct);
-            // Only retry an explicit rejection before dispatch, never a lost reply.
-            if (reply.Error?.Code != Reloading || retries == 3)
-                return reply;
-            await Task.Delay(40, ct);
+            for (var retries = 0; ; retries++)
+            {
+                trace?.Count("ipc_attempts", 1);
+                var reply = await ExchangeAsync(project, request, trace, ct);
+                // Only retry an explicit rejection before dispatch, never a lost reply.
+                if (reply.Error?.Code != Reloading || retries == 3)
+                    return reply;
+                var started = trace?.Stamp() ?? 0;
+                try { await Task.Delay(40, ct); }
+                finally { trace?.Phase("reload_delay", started); }
+            }
         }
+        catch (OperationCanceledException) { trace?.Complete("cancelled"); throw; }
+        catch (IOException) { trace?.Complete("daemon_unavailable"); throw; }
     }
 
-    private static async Task<Reply> ExchangeAsync(Project project, Request request, CancellationToken ct)
+    private static async Task<Reply> ExchangeAsync(Project project, Request request, TelemetryTrace? trace, CancellationToken ct)
     {
-        await using var stream = await DaemonClient.ConnectAsync(project, ct);
+        var started = trace?.Stamp() ?? 0;
+        Stream connected;
+        try { connected = await DaemonClient.ConnectAsync(project, ct); }
+        finally { trace?.Phase("connect", started); }
+        await using var stream = connected;
         using var output = new StreamWriter(stream, new UTF8Encoding(false), leaveOpen: true) { AutoFlush = true };
         using var input = new StreamReader(stream, Encoding.UTF8, leaveOpen: true);
-        await output.WriteLineAsync(JsonSerializer.Serialize(request, Wire.Default.Request).AsMemory(), ct);
-        var line = await input.ReadLineAsync(ct) ?? throw new IOException("Daemon disconnected without a reply.");
-        return JsonSerializer.Deserialize(line, Wire.Default.Reply) ?? throw new IOException("Daemon sent an empty reply.");
+        started = trace?.Stamp() ?? 0;
+        try
+        {
+            await output.WriteLineAsync(JsonSerializer.Serialize(request, Wire.Default.Request).AsMemory(), ct);
+            var line = await input.ReadLineAsync(ct) ?? throw new IOException("Daemon disconnected without a reply.");
+            return JsonSerializer.Deserialize(line, Wire.Default.Reply) ?? throw new IOException("Daemon sent an empty reply.");
+        }
+        finally { trace?.Phase("ipc_roundtrip", started); }
     }
 
     internal static async Task<Stream?> TryConnectAsync(Project project, CancellationToken ct)
@@ -63,7 +82,7 @@ internal static class Ipc
         catch { socket.Dispose(); throw; }
     }
 
-    public static async Task ServeAsync(Project project, Func<Request, CancellationToken, Task<Reply>> dispatch,
+    public static async Task ServeAsync(Project project, Func<Request, TelemetryTrace?, CancellationToken, Task<Reply>> dispatch,
         TimeSpan idleTimeout, CancellationToken ct, CancellationToken reload)
     {
         using var accepting = CancellationTokenSource.CreateLinkedTokenSource(ct, reload);
@@ -133,7 +152,8 @@ internal static class Ipc
         }
     }
 
-    private static async Task HandleAsync(Stream stream, Func<Request, CancellationToken, Task<Reply>> dispatch, CancellationToken ct)
+    private static async Task HandleAsync(Stream stream, Func<Request, TelemetryTrace?, CancellationToken, Task<Reply>> dispatch,
+        CancellationToken ct)
     {
         await using (stream)
         {
@@ -146,15 +166,30 @@ internal static class Ipc
                 var line = await input.ReadLineAsync(deadline.Token);
                 if (line is null)
                     return;
-                Reply reply;
+                Request request;
                 try
                 {
-                    var request = JsonSerializer.Deserialize(line, Wire.Default.Request)
+                    request = JsonSerializer.Deserialize(line, Wire.Default.Request)
                         ?? throw new JsonException("Expected a request object.");
-                    reply = await dispatch(request, ct);
                 }
-                catch (JsonException ex) { reply = Reply.Fail("invalid_json", ex.Message); }
-                await output.WriteLineAsync(JsonSerializer.Serialize(reply, Wire.Default.Reply).AsMemory(), ct);
+                catch (JsonException ex)
+                {
+                    var invalid = Reply.Fail("invalid_json", ex.Message);
+                    await output.WriteLineAsync(JsonSerializer.Serialize(invalid, Wire.Default.Reply).AsMemory(), ct);
+                    return;
+                }
+                using var trace = TelemetryTrace.Start("daemon", request.Method, TelemetryTrace.ClientName(request.Client) ?? "ipc",
+                    request.RequestId);
+                try
+                {
+                    var reply = await dispatch(request, trace, ct);
+                    var started = trace?.Stamp() ?? 0;
+                    try { await output.WriteLineAsync(JsonSerializer.Serialize(reply, Wire.Default.Reply).AsMemory(), ct); }
+                    finally { trace?.Phase("response_write", started); }
+                    trace?.Complete(reply);
+                }
+                catch (IOException) { trace?.Complete("transport_error"); }
+                catch (OperationCanceledException) { trace?.Complete("cancelled"); }
             }
             catch (IOException) { }
             catch (OperationCanceledException) { }

@@ -80,6 +80,8 @@ internal static partial class Program
         }
 
         var command = args[0];
+        using var trace = command is "status" or "search" or "summary"
+            ? TelemetryTrace.Start("client", command, "cli") : null;
         var positional = new List<string>();
         string? root = null;
         string? mode = null;
@@ -151,8 +153,11 @@ internal static partial class Program
             case "summary":
                 var request = new Request(command, command == "search" ? positional[0] : null, k, mode,
                     command == "summary" ? positional[0] : null, cacheOnly);
-                var response = await Ipc.CallAsync(project, request, ct);
+                var response = await Ipc.CallAsync(project, request, ct, trace);
+                var rendering = trace?.Stamp() ?? 0;
                 Output.WriteCli(command, response, format, color);
+                trace?.Phase("render", rendering);
+                trace?.Complete(response);
                 return response.Ok ? 0 : 1;
             default:
                 throw new ArgumentException($"Unknown command: {command}");

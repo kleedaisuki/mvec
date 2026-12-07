@@ -80,14 +80,16 @@ internal static class Mcp
             _ => throw new ArgumentException("Unknown tool.")
         };
 
+        using var trace = TelemetryTrace.Start("client", method, "mcp");
         var request = args.ValueKind == JsonValueKind.Undefined
             ? new Request(method)
-            : (args.Deserialize(Wire.Default.Request) ?? throw new JsonException()).WithMethod(method);
+            : (args.Deserialize(Wire.Default.Request) ?? throw new JsonException()) with { Method = method, RequestId = null, Client = null };
         Reply response;
-        try { response = await Ipc.CallAsync(project, request, ct); }
+        try { response = await Ipc.CallAsync(project, request, ct, trace); }
         catch (IOException ex) { response = Reply.Fail("daemon_unavailable", ex.Message); }
+        var rendering = trace?.Stamp() ?? 0;
         var text = FormatContent(method, response, compact);
-        return MakeJson(writer =>
+        var content = MakeJson(writer =>
         {
             writer.WriteStartObject();
             if (!response.Ok)
@@ -100,6 +102,9 @@ internal static class Mcp
             writer.WriteEndArray();
             writer.WriteEndObject();
         });
+        trace?.Phase("render", rendering);
+        trace?.Complete(response);
+        return content;
     }
 
     private static string FormatContent(string method, Reply response, bool compact)
@@ -112,8 +117,6 @@ internal static class Mcp
         new Output(content, compact: true, color: false).Write(method, response);
         return content.ToString().TrimEnd('\n');
     }
-
-    private static Request WithMethod(this Request request, string method) => request with { Method = method };
 
     private static bool TryProperty(JsonElement element, string name, out JsonElement property)
     {

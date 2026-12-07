@@ -66,7 +66,7 @@ internal static class Daemon
             await indexer.StopAsync(flush, indexing.Token);
         }
 
-        async Task<Reply> DispatchAsync(Request request, CancellationToken token)
+        async Task<Reply> DispatchAsync(Request request, TelemetryTrace? trace, CancellationToken token)
         {
             try
             {
