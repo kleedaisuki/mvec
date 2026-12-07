@@ -11,7 +11,7 @@ internal static class Mcp
     private const int MaxToolCalls = 8;
     private const string Tools = """
         {"tools":[
-          {"name":"mvec_search","description":"Find project files by semantic relevance.","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"top_k":{"type":"integer","minimum":1,"maximum":100},"mode":{"enum":["exact","ann"]}},"required":["query"]}},
+          {"name":"mvec_search","description":"Find project files by semantic relevance.","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"top_k":{"type":"integer","minimum":1,"maximum":100},"mode":{"enum":["exact","ann"]},"consistency":{"enum":["fresh","snapshot"],"description":"Fresh waits for the pending index update (default). Snapshot searches the latest committed index without waiting after initialization; use for exploration while files are changing."}},"required":["query"]}},
           {"name":"mvec_summary","description":"Get a document summary. Generates on cache miss unless cache_only is true.","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"cache_only":{"type":"boolean"}},"required":["path"]}},
           {"name":"mvec_status","description":"Get the project indexing status.","inputSchema":{"type":"object","properties":{}}}
         ]}

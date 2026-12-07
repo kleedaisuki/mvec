@@ -63,7 +63,7 @@ internal static partial class Program
                   init                 Write .mvec/config.toml
                   serve                Optional: keep the daemon running in the foreground
                   status               Show daemon and index status
-                  search QUERY         Search files [--top-k N] [--mode exact|ann]
+                  search QUERY         Search files [--top-k N] [--mode exact|ann] [--consistency fresh|snapshot]
                   summary PATH         Get/generate a document summary [--cache-only]
                   login                Authorize ChatGPT plan usage [--no-browser] [--port N]
                   logout               Disconnect this project's ChatGPT session
@@ -85,6 +85,7 @@ internal static partial class Program
         var positional = new List<string>();
         string? root = null;
         string? mode = null;
+        string? consistency = null;
         int? k = null;
         var format = OutputFormat.Auto;
         var color = ColorMode.Auto;
@@ -106,6 +107,7 @@ internal static partial class Program
                 case "--project": root = Value(); break;
                 case "--top-k" when command == "search": k = int.Parse(Value(), CultureInfo.InvariantCulture); break;
                 case "--mode" when command == "search": mode = Value(); break;
+                case "--consistency" when command == "search": consistency = Value(); break;
                 case "--cache-only" when command == "summary": cacheOnly = true; break;
                 case "--format" when command is "search" or "status" or "summary" or "mcp":
                     format = Output.ParseFormat(Value());
@@ -154,7 +156,8 @@ internal static partial class Program
                 var locationsOnly = command == "search" && (format == OutputFormat.Compact ||
                     format == OutputFormat.Auto && !Console.IsOutputRedirected);
                 var request = new Request(command, command == "search" ? positional[0] : null, k, mode,
-                    command == "summary" ? positional[0] : null, cacheOnly, LocationsOnly: locationsOnly ? true : null);
+                    command == "summary" ? positional[0] : null, cacheOnly, LocationsOnly: locationsOnly ? true : null,
+                    Consistency: consistency);
                 var response = await Ipc.CallAsync(project, request, ct, trace);
                 var rendering = trace?.Stamp() ?? 0;
                 Output.WriteCli(command, response, format, color);

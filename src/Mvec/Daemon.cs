@@ -135,11 +135,13 @@ internal static class Daemon
         async Task<Reply> SearchAsync(Request request, TelemetryTrace? trace, CancellationToken token)
         {
             var k = request.TopK ?? 10;
+            var consistency = request.Consistency ?? config.Search.Consistency;
             if (k is < 1 or > 100 || request.Mode is not (null or "exact" or "ann")
+                || consistency is not ("fresh" or "snapshot")
                 || string.IsNullOrWhiteSpace(request.Query) || request.Query.Length > 16000)
-                return Reply.Fail("invalid_request", "search requires a query of 1–16000 characters, top_k of 1–100 and mode exact or ann.");
+                return Reply.Fail("invalid_request", "search requires a query of 1–16000 characters, top_k of 1–100, mode exact or ann, and consistency fresh or snapshot.");
             var started = trace?.Stamp() ?? 0;
-            var refresh = indexer.RefreshAsync(indexing.Token, request: trace);
+            var refresh = indexer.RefreshAsync(indexing.Token, consistency == "snapshot", trace);
             var concurrentQuery = config.Search.OverlapQuery && !refresh.IsCompleted
                 ? QueryAsync(request.Query, trace, token).AsTask()
                 : null;
@@ -171,7 +173,7 @@ internal static class Daemon
             try
             {
                 result = await store.SearchAsync(query.Vector, k, request.Mode, includeText: request.LocationsOnly != true,
-                    cacheable: query.Origin != QueryEmbeddingOrigin.Provider, trace: trace, ct: token);
+                    cacheable: config.Embedding.QueryCacheEntries > 0, trace: trace, ct: token);
             }
             finally { trace?.Phase("sqlite_search", started); }
             trace?.Count("hits", result.Hits.Length);

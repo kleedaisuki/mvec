@@ -32,9 +32,9 @@ internal sealed class Config
                 !(e.Dimensions is 256 or 512 or 1024 or 2048 && e.IsVoyage4(e.Model) && e.IsVoyage4(e.QueryModel)))))
             throw new InvalidDataException("Distinct [embedding].query_model is supported only within the Voyage 4 space.");
         var s = config.Search;
-        if (s.Mode is not ("exact" or "ann") || s.TrainMinVectors is < 16 or > 100_000
+        if (s.Mode is not ("exact" or "ann") || s.Consistency is not ("fresh" or "snapshot") || s.TrainMinVectors is < 16 or > 100_000
             || !(s.Probe > 0 && s.Probe <= 1) || s.Candidates is < 1 or > 32 || s.MmapBytes is < 0 or > 268_435_456)
-            throw new InvalidDataException("Invalid [search] mode, train_min_vectors, probe, candidates or mmap_bytes.");
+            throw new InvalidDataException("Invalid [search] mode, consistency, train_min_vectors, probe, candidates or mmap_bytes.");
         var i = config.Index;
         if (i.ChunkChars is < 128 or > 16000 || i.MaxFileBytes is < 128 or > 134_217_728
             || i.ReconcileSeconds is < 1 or > 86400 || i.RetiredCacheBytes is < 0 or > 1_073_741_824
@@ -119,6 +119,7 @@ internal sealed class EmbeddingConfig
 internal sealed class SearchConfig
 {
     [TomlPropertyName("mode")] public string Mode { get; set; } = "exact";
+    [TomlPropertyName("consistency")] public string Consistency { get; set; } = "fresh";
     [TomlPropertyName("train_min_vectors")] public int TrainMinVectors { get; set; } = 5000;
     [TomlPropertyName("probe")] public double Probe { get; set; } = .10;
     [TomlPropertyName("candidates")] public int Candidates { get; set; } = 4;

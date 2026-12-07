@@ -1,10 +1,9 @@
-using System.Diagnostics;
 using System.IO.Enumeration;
 using System.Runtime.ExceptionServices;
 
 namespace Mvec;
 
-internal sealed class Indexer : IDisposable
+internal sealed partial class Indexer : IDisposable
 {
     private const int CommitSize = 32;
     private static readonly EnumerationOptions ScanOptions = new()
@@ -24,13 +23,8 @@ internal sealed class Indexer : IDisposable
     private readonly Lock gate = new();
     private readonly TimeSpan reconcileInterval;
     private HashSet<string> pending = new(StringComparer.Ordinal);
-    private Task<string?> refresh = Task.FromResult<string?>(null);
-    private string? refreshId;
-    private bool scheduled;
     private bool needsScan = true;
-    private bool scanning;
     private long? lastScan;
-    private bool busy;
     private volatile string? error;
 
     public Indexer(Project project, IndexConfig config, Store store, Embeddings embeddings)
@@ -52,16 +46,7 @@ internal sealed class Indexer : IDisposable
         watcher.Created += (_, e) => Signal(e.FullPath);
         watcher.Changed += (_, e) => Signal(e.FullPath);
         watcher.Deleted += (_, e) => Signal(e.FullPath);
-        watcher.Renamed += (_, e) =>
-        {
-            if (OperatingSystem.IsWindows() && Project.PathComparer.Equals(e.FullPath, e.OldFullPath))
-                Scan();
-            else
-            {
-                Signal(e.FullPath);
-                Signal(e.OldFullPath);
-            }
-        };
+        watcher.Renamed += (_, e) => SignalRename(e.OldFullPath, e.FullPath);
         watcher.Error += (_, e) =>
         {
             Report("watcher", e.GetException());
@@ -74,40 +59,39 @@ internal sealed class Indexer : IDisposable
     {
         var s = store.Statistics();
         lock (gate)
-            return new(s.Files, s.Chunks, s.Vectors, s.Mode, s.Vec1, lastScan.HasValue, busy, pending.Count, error);
+            return new(s.Files, s.Chunks, s.Vectors, s.Mode, s.Vec1, lastScan.HasValue, running is not null || queued is not null, pending.Count, error);
     }
 
-    public Task<string?> RefreshAsync(CancellationToken ct, bool train = true, TelemetryTrace? request = null)
+    private string? WatchedPath(string fullPath)
     {
-        lock (gate)
-        {
-            if (!scheduled && (ScanDue() || pending.Count != 0))
-            {
-                // Requests share a queued pass until it takes ownership of the pending set.
-                var previous = refresh;
-                scheduled = true;
-                var trace = TelemetryTrace.Start("refresh", train ? "search" : "shutdown", request?.Client, request?.RequestId);
-                refreshId = trace?.RefreshId;
-                var queued = trace?.Stamp() ?? 0;
-                refresh = Task.Run(() => RefreshAfterAsync(previous, train, trace, queued, ct), CancellationToken.None);
-            }
-            if (request is not null && !refresh.IsCompleted)
-                request.RefreshId = refreshId;
-            return refresh;
-        }
-    }
-
-    public Task<string?> StopAsync(bool flush, CancellationToken ct, TelemetryTrace? trace = null)
-    {
-        watcher.EnableRaisingEvents = false;
-        return flush ? RefreshAsync(ct, train: false, request: trace) : refresh;
+        var path = project.Relative(fullPath);
+        return path != "." && project.Includes(path, config) ? path : null;
     }
 
     private void Signal(string fullPath)
     {
-        var path = project.Relative(fullPath);
-        if (path != "." && project.Includes(path, config))
+        if (WatchedPath(fullPath) is { } path)
             Queue(path);
+    }
+
+    private void SignalRename(string oldFullPath, string fullPath)
+    {
+        if (OperatingSystem.IsWindows() && Project.PathComparer.Equals(fullPath, oldFullPath))
+        {
+            Scan();
+            return;
+        }
+
+        var from = WatchedPath(oldFullPath);
+        var to = WatchedPath(fullPath);
+        lock (gate)
+        {
+            // A pass must take both sides of one observed move together.
+            if (from is not null)
+                pending.Add(from);
+            if (to is not null)
+                pending.Add(to);
+        }
     }
 
     private void Queue(string path)
@@ -118,71 +102,6 @@ internal sealed class Indexer : IDisposable
     private void Scan()
     {
         lock (gate) needsScan = true;
-    }
-
-    private bool ScanDue() => needsScan ||
-        (!scanning && lastScan is { } time && Stopwatch.GetElapsedTime(time) >= reconcileInterval);
-
-    private async Task<string?> RefreshAfterAsync(Task<string?> previous, bool train, TelemetryTrace? trace, long queued,
-        CancellationToken ct)
-    {
-        using var telemetry = trace;
-        await previous;
-        trace?.Phase("queue", queued);
-        HashSet<string> paths;
-        bool scan;
-        lock (gate)
-        {
-            scheduled = false;
-            scan = ScanDue();
-            scanning = scan;
-            needsScan = false;
-            paths = pending;
-            pending = new(StringComparer.Ordinal);
-            busy = true;
-            error = null;
-        }
-
-        try
-        {
-            trace?.Count("paths_queued", paths.Count);
-            trace?.Count("reconcile_passes", scan ? 1 : 0);
-            ct.ThrowIfCancellationRequested();
-            var files = scan ? Reconcile(trace, ct) : ProcessEvents(paths, trace, ct);
-            await ApplyAsync(files, trace, ct);
-            ct.ThrowIfCancellationRequested();
-            var started = trace?.Stamp() ?? 0;
-            store.TrimEmbeddingCache();
-            trace?.Phase("cache_trim", started);
-            if (train)
-            {
-                started = trace?.Stamp() ?? 0;
-                store.TrainIfReady();
-                trace?.Phase("train_check", started);
-            }
-            if (scan)
-                lock (gate) lastScan = Stopwatch.GetTimestamp();
-            trace?.Complete();
-            return null;
-        }
-        catch (Exception ex)
-        {
-            lock (gate)
-            {
-                needsScan |= scan;
-                pending.UnionWith(paths);
-            }
-            trace?.Complete(ct.IsCancellationRequested ? "cancelled" : "indexing_failed");
-            return Report("indexing", ex);
-        }
-        finally
-        {
-            lock (gate)
-            {
-                scanning = false;
-                busy = false;
-            }
-        }
     }
 
     private IEnumerable<PendingFile> Reconcile(TelemetryTrace? trace, CancellationToken ct)

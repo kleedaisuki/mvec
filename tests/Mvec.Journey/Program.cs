@@ -55,6 +55,8 @@ internal sealed class Journey(string executable, string scratch)
             await ApproximateAsync(Path.Join(working, "ann"));
             await QueryCacheAsync(Path.Join(working, "cache"));
             await DenseSnapshotsAsync(Path.Join(working, "dense"));
+            await MixedAgentsAsync(Path.Join(working, "mixed"));
+            await SnapshotRetirementAsync(Path.Join(working, "retire"));
             await LocalUpdateAsync(Path.Join(working, "local"));
             await DeltaActivationAsync(Path.Join(working, "delta"));
             await BulkActivationAsync(Path.Join(working, "bulk"));
@@ -62,7 +64,7 @@ internal sealed class Journey(string executable, string scratch)
             await TraceAsync(Path.Join(working, "trace"));
             await SummaryAsync(Path.Join(working, "oauth"), chat);
             Check(routerCalls > 0 && voyageCalls > 0 && largestBatch > 1, "both provider adapters and batching exercised");
-            Console.WriteLine("mvec journey passed: auto-start, deferred refresh, shutdown flush, exact and ANN, concurrent snapshots, local updates, query deduplication, bounded history, correlated telemetry, restart, isolation, summaries and MCP");
+            Console.WriteLine("mvec journey passed: auto-start, deferred refresh, shutdown flush, exact and ANN, mixed fresh/snapshot agents, local updates, query deduplication, bounded history, correlated telemetry, restart, isolation, summaries and MCP");
         }
         finally { Directory.Delete(working, recursive: true); }
     }
@@ -469,6 +471,124 @@ internal sealed class Journey(string executable, string scratch)
         }
     }
 
+    private async Task MixedAgentsAsync(string root)
+    {
+        const string left = "MIX_COLD original compiler emitter";
+        const string right = "MIX_RIGHT original compiler parser";
+        const string newLeft = "MIX_LEFT_UPDATE revised compiler emitter";
+        const string newRight = "MIX_RIGHT_UPDATE revised compiler parser";
+        const string failing = "MIX_FAILURE new compiler emitter";
+        const string query = "Locate the mixed-workload compiler components";
+        await InitAsync(root, "openrouter", "exact");
+        var project = new Project(root);
+        var config = File.ReadAllText(project.ConfigPath);
+        File.WriteAllText(project.ConfigPath, config.Replace("[search]", "[search]\nconsistency = \"snapshot\"", StringComparison.Ordinal));
+        Write(root, "left.cs", left);
+        Write(root, "right.cs", right);
+        await using var daemon = await StartDaemonAsync(root);
+        await using (var cold = Hold("MIX_COLD"))
+        {
+            var firstSearch = ReadAsync();
+            await cold.Arrived.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Check(!firstSearch.IsCompleted, "snapshot mode shares initialization rather than returning an uninitialized index");
+            cold.Release();
+            Check(ChunkAt(await firstSearch, "left.cs") == left && indexed[left] == 1, "cold snapshot initializes normally");
+        }
+
+        await using (var publishingLeft = Hold("MIX_LEFT_UPDATE"))
+        await using (var publishingRight = Hold("MIX_RIGHT_UPDATE"))
+        {
+            Write(root, "left.cs", newLeft);
+            await WaitAsync(root, "left agent's write observed", HasPending);
+            var first = await ReadAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            await publishingLeft.Arrived.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            Check(ChunkAt(first, "left.cs") == left, "default snapshot read returns the prior committed source");
+
+            Write(root, "right.cs", newRight);
+            await WaitAsync(root, "right agent's write observed during the first refresh", HasPending);
+            var exploration = await Task.WhenAll(Enumerable.Range(0, 8)
+                .Select(_ => ReadAsync("snapshot"))).WaitAsync(TimeSpan.FromSeconds(5));
+            Check(exploration.All(result => ChunkAt(result, "left.cs") == left && ChunkAt(result, "right.cs") == right)
+                && !publishingRight.Arrived.Task.IsCompleted && queried[query] == 1,
+                "exploration uses one committed revision while the writer owns the first pass");
+
+            var verify = ReadAsync("fresh");
+            publishingLeft.Release();
+            await publishingRight.Arrived.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            var mid = await ReadAsync("snapshot").WaitAsync(TimeSpan.FromSeconds(5));
+            Check(!verify.IsCompleted && ChunkAt(mid, "left.cs") == newLeft && ChunkAt(mid, "right.cs") == right,
+                "the fresh request waits for the queued cut while snapshot reads see the completed first transaction");
+            publishingRight.Release();
+            var committed = await verify;
+            Check(ChunkAt(committed, "left.cs") == newLeft && ChunkAt(committed, "right.cs") == newRight
+                && indexed[newLeft] == 1 && indexed[newRight] == 1 && queried[query] == 1,
+                "the next cut publishes both agents' current files and invalidates the cached result");
+        }
+
+        Write(root, "left.cs", failing);
+        await WaitAsync(root, "failure test write observed", HasPending);
+        Check(failNextDocument.TryAdd(failing, 0), "inject a failure for the detached update");
+        Check(ChunkAt(await ReadAsync("snapshot"), "left.cs") == newLeft,
+            "a detached refresh failure leaves the committed snapshot usable");
+        await WaitAsync(root, "failed detached work remains pending", status =>
+            !Busy(status) && HasPending(status) && status.TryGetProperty("last_error", out _));
+        Check(ChunkAt(await ReadAsync("fresh"), "left.cs") == failing && indexed[failing] == 2,
+            "a fresh request retries a failed detached update");
+
+        var cli = await CallAsync(root, true, "search", query, "--consistency", "snapshot", "--top-k", "2");
+        Check(ChunkAt(cli, "left.cs") == failing, "CLI accepts explicit snapshot consistency");
+        await TestMcpAsync(root, consistency: "snapshot");
+        var invalid = await RunAsync(root, "search", query, "--consistency", "unknown");
+        Check(invalid.Exit == 1 && Text(Parse(invalid.Out).GetProperty("error"), "code") == "invalid_request",
+            "invalid consistency is rejected without changing the displayed result");
+
+        async Task<JsonElement> ReadAsync(string? consistency = null)
+        {
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            var reply = await Ipc.CallAsync(project, new Request("search", query, 2, "exact", Consistency: consistency), timeout.Token);
+            Check(reply.Ok && reply.Result.HasValue, $"mixed {consistency} retrieval succeeds: {reply.Error}");
+            return reply.Result!.Value;
+        }
+    }
+
+    private async Task SnapshotRetirementAsync(string root)
+    {
+        const string baseline = "RETIRE source checked in at bootstrap";
+        const string first = "RETIRE_ACTIVE source freezes in the active pass";
+        const string tail = "RETIRE_TAIL source pending when the daemon retires";
+        await InitAsync(root, "openrouter", "exact");
+        var project = new Project(root);
+        File.AppendAllText(project.ConfigPath, "\n[daemon]\nidle_seconds = 1\n");
+        Write(root, "main.cs", baseline);
+        Check(ChunkAt(await SearchAsync(root, baseline, 2), "main.cs") == baseline, "background index initialized");
+
+        await using var active = Hold("RETIRE_ACTIVE");
+        await using var final = Hold("RETIRE_TAIL");
+        Write(root, "main.cs", first);
+        await WaitAsync(root, "snapshot retirement active edit observed", HasPending);
+        var snapshot = await CallAsync(root, true, "search", baseline, "--consistency", "snapshot", "--top-k", "2");
+        Check(ChunkAt(snapshot, "main.cs") == baseline, "detached search completes before idle retirement");
+        await active.Arrived.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        Write(root, "tail.cs", tail);
+        await WaitAsync(root, "snapshot retirement pending edit observed", HasPending);
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        while (await Ipc.TryConnectAsync(project, limit.Token) is { } listener)
+        {
+            await listener.DisposeAsync();
+            await Task.Delay(TimeSpan.FromMilliseconds(1100), limit.Token);
+        }
+        using (var owner = DaemonLock.TryAcquire(project))
+            Check(owner is null, "retirement drains the detached writer after closing the listener");
+        active.Release();
+        await final.Arrived.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        final.Release();
+        await WaitForIdleExitAsync(project);
+        var reopened = await CallAsync(root, true, "status");
+        Check(Count(reopened, "files") == 2 && indexed[first] == 1 && indexed[tail] == 1,
+            "retirement publishes the active pass and the pending tail without a new search");
+        await WaitForIdleExitAsync(project);
+    }
+
     private async Task DeltaActivationAsync(string project)
     {
         const string file = "compiler.cs";
@@ -653,7 +773,9 @@ internal sealed class Journey(string executable, string scratch)
             && searches.Any(e => Text(e, "query_origin") == "cache"),
             "shared refresh and successful query cache hits have distinct accounting");
         Check(searches.Count(e => e.GetProperty("counts").TryGetProperty("search_cache_hit", out var hit)
-            && hit.GetInt64() == 1) == 2, "ranking cache hits are distinct from query vector hits");
+            && hit.GetInt64() == 1) == 3 && searches.Count(e => e.GetProperty("counts")
+                .TryGetProperty("search_rank_executions", out var executed) && executed.GetInt64() == 1) == 4,
+            "ranking executions and ranking cache hits are distinct from query vector hits");
         Check(events.Any(e => Text(e, "event") == "startup") && events.Any(e => Text(e, "event") == "shutdown"),
             "daemon lifecycle telemetry is available");
     }
@@ -837,14 +959,16 @@ internal sealed class Journey(string executable, string scratch)
             "status and cached summary are readable outside JSON");
     }
 
-    private async Task TestMcpAsync(string project, bool compact = false)
+    private async Task TestMcpAsync(string project, bool compact = false, string? consistency = null)
     {
         using var child = Start(project, compact ? ["mcp", "--format", "compact"] : ["mcp"]);
         await child.StandardInput.WriteLineAsync("""{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}""");
         Check(Text(Parse((await child.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(10)))!)
             .GetProperty("result"), "protocolVersion") == "2025-11-25", "MCP handshake");
         await child.StandardInput.WriteLineAsync("""{"jsonrpc":"2.0","method":"notifications/initialized"}""");
-        await child.StandardInput.WriteLineAsync("""{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mvec_search","arguments":{"query":"native lowering","top_k":1}}}""");
+        await child.StandardInput.WriteLineAsync(consistency is null
+            ? """{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mvec_search","arguments":{"query":"native lowering","top_k":1}}}"""
+            : $$$$"""{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mvec_search","arguments":{"query":"native lowering","top_k":1,"consistency":"{{{{consistency}}}}"}}}""");
         var result = Parse((await child.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(10)))!).GetProperty("result");
         var content = Text(result.GetProperty("content")[0], "text");
         if (compact)
