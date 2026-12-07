@@ -1,5 +1,4 @@
-using System.Collections.Concurrent;
-using System.Threading.Channels;
+using System.Diagnostics;
 
 namespace Mvec;
 
@@ -12,14 +11,16 @@ internal sealed class Indexer : IDisposable
     private readonly Embeddings embeddings;
     private readonly FileSystemWatcher watcher;
     private readonly string recipe;
-    private readonly ConcurrentDictionary<string, byte> pending = new(StringComparer.Ordinal);
-    private readonly Channel<byte> wake = Channel.CreateBounded<byte>(1);
-    private readonly TaskCompletionSource firstIndex = new(TaskCreationOptions.RunContinuationsAsynchronously);
-    private int needsScan = 1;
-    private volatile bool busy = true;
-    private volatile bool initialScanComplete;
+    private readonly Lock gate = new();
+    private readonly TimeSpan reconcileInterval;
+    private HashSet<string> pending = new(StringComparer.Ordinal);
+    private Task<string?> refresh = Task.FromResult<string?>(null);
+    private bool scheduled;
+    private bool needsScan = true;
+    private bool scanning;
+    private long? lastScan;
+    private bool busy;
     private volatile string? error;
-    private volatile string? firstIndexError;
 
     public Indexer(Project project, IndexConfig config, Store store, Embeddings embeddings)
     {
@@ -28,6 +29,7 @@ internal sealed class Indexer : IDisposable
         this.store = store;
         this.embeddings = embeddings;
         recipe = FormattableString.Invariant($"line-v1/{config.ChunkChars}");
+        reconcileInterval = TimeSpan.FromSeconds(config.ReconcileSeconds);
         watcher = new(project.Root)
         {
             IncludeSubdirectories = true,
@@ -52,89 +54,104 @@ internal sealed class Indexer : IDisposable
             Scan();
         };
         watcher.EnableRaisingEvents = true;
-        wake.Writer.TryWrite(0);
     }
 
     public DaemonStatus Status()
     {
         var s = store.Statistics();
-        return new(s.Files, s.Chunks, s.Vectors, s.Mode, s.Vec1, initialScanComplete, busy, pending.Count, error);
+        lock (gate)
+            return new(s.Files, s.Chunks, s.Vectors, s.Mode, s.Vec1, lastScan.HasValue, busy, pending.Count, error);
     }
 
-    public async Task<string?> FirstIndexAsync(CancellationToken ct)
+    public Task<string?> RefreshAsync(CancellationToken ct, bool train = true)
     {
-        await firstIndex.Task.WaitAsync(ct);
-        return firstIndexError;
+        lock (gate)
+        {
+            if (!scheduled && (ScanDue() || pending.Count != 0))
+            {
+                // Requests share a queued pass until it takes ownership of the pending set.
+                var previous = refresh;
+                scheduled = true;
+                refresh = Task.Run(() => RefreshAfterAsync(previous, train, ct), CancellationToken.None);
+            }
+            return refresh;
+        }
     }
 
-    private void Signal(string fullPath) => Queue(project.Relative(fullPath));
+    public Task<string?> StopAsync(bool flush, CancellationToken ct)
+    {
+        watcher.EnableRaisingEvents = false;
+        return flush ? RefreshAsync(ct, train: false) : refresh;
+    }
+
+    private void Signal(string fullPath)
+    {
+        var path = project.Relative(fullPath);
+        if (path != "." && project.Includes(path, config))
+            Queue(path);
+    }
 
     private void Queue(string path)
     {
-        if (path == "." || !project.Includes(path, config))
-            return;
-        pending.TryAdd(path, 0);
-        wake.Writer.TryWrite(0);
+        lock (gate) pending.Add(path);
     }
 
     private void Scan()
     {
-        Interlocked.Exchange(ref needsScan, 1);
-        wake.Writer.TryWrite(0);
+        lock (gate) needsScan = true;
     }
 
-    public async Task RunAsync(CancellationToken ct)
+    private bool ScanDue() => needsScan ||
+        (!scanning && lastScan is { } time && Stopwatch.GetElapsedTime(time) >= reconcileInterval);
+
+    private async Task<string?> RefreshAfterAsync(Task<string?> previous, bool train, CancellationToken ct)
     {
-        using var timer = new PeriodicTimer(TimeSpan.FromSeconds(config.ReconcileSeconds));
-        var recovery = RecoverAsync(timer, ct);
-        var retrySeconds = 1;
+        await previous;
+        HashSet<string> paths;
+        bool scan;
+        lock (gate)
+        {
+            scheduled = false;
+            scan = ScanDue();
+            scanning = scan;
+            needsScan = false;
+            paths = pending;
+            pending = new(StringComparer.Ordinal);
+            busy = true;
+            error = null;
+        }
+
         try
         {
-            while (await wake.Reader.WaitToReadAsync(ct))
+            ct.ThrowIfCancellationRequested();
+            if (scan)
+                await ReconcileAsync(ct);
+            else
+                await ProcessEventsAsync(paths, ct);
+            ct.ThrowIfCancellationRequested();
+            if (train)
+                store.TrainIfReady();
+            if (scan)
+                lock (gate) lastScan = Stopwatch.GetTimestamp();
+            return null;
+        }
+        catch (Exception ex)
+        {
+            lock (gate)
             {
-                busy = true;
-                wake.Reader.TryRead(out _);
-                error = null;
-                try
-                {
-                    if (Interlocked.Exchange(ref needsScan, 0) != 0)
-                    {
-                        await ReconcileAsync(ct);
-                        initialScanComplete = true;
-                        IndexReady();
-                    }
-                    await ProcessEventsAsync(ct);
-                    ct.ThrowIfCancellationRequested();
-                    store.TrainIfReady();
-                    retrySeconds = 1;
-                }
-                catch (Exception ex) when (ex is not OperationCanceledException || !ct.IsCancellationRequested)
-                {
-                    Report("indexing", ex);
-                    if (!firstIndex.Task.IsCompleted)
-                    {
-                        firstIndexError = error;
-                        firstIndex.TrySetResult();
-                    }
-                    await Task.Delay(TimeSpan.FromSeconds(retrySeconds), ct);
-                    retrySeconds = Math.Min(retrySeconds * 2, 60);
-                    Scan();
-                }
-                finally { busy = false; }
+                needsScan |= scan;
+                pending.UnionWith(paths);
             }
+            return Report("indexing", ex);
         }
         finally
         {
-            timer.Dispose();
-            try { await recovery; }
-            catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+            lock (gate)
+            {
+                scanning = false;
+                busy = false;
+            }
         }
-    }
-
-    private async Task RecoverAsync(PeriodicTimer timer, CancellationToken ct)
-    {
-        while (await timer.WaitForNextTickAsync(ct))
-            Scan();
     }
 
     private async Task ReconcileAsync(CancellationToken ct)
@@ -142,7 +159,7 @@ internal sealed class Indexer : IDisposable
         var known = store.Paths().ToHashSet(StringComparer.Ordinal);
         var batch = new List<PendingFile>(GroupSize);
         var observed = OperatingSystem.IsWindows() ? new HashSet<string>(Project.PathComparer) : null;
-        foreach (var path in Files(project.Root))
+        foreach (var path in Files(project.Root, ct))
         {
             known.Remove(path);
             observed?.Add(path);
@@ -153,12 +170,13 @@ internal sealed class Indexer : IDisposable
         await ApplyAsync(batch, ct);
     }
 
-    private IEnumerable<string> Files(string directory)
+    private IEnumerable<string> Files(string directory, CancellationToken ct)
     {
         var dirs = new Stack<string>();
         dirs.Push(directory);
         while (dirs.TryPop(out var dir))
         {
+            ct.ThrowIfCancellationRequested();
             string[] entries;
             try { entries = Directory.GetFileSystemEntries(dir); }
             catch (DirectoryNotFoundException) { continue; }
@@ -186,29 +204,30 @@ internal sealed class Indexer : IDisposable
         catch (DirectoryNotFoundException) { return null; }
     }
 
-    private async Task ProcessEventsAsync(CancellationToken ct)
+    private async Task ProcessEventsAsync(HashSet<string> paths, CancellationToken ct)
     {
         var batch = new List<PendingFile>(GroupSize);
-        foreach (var path in pending.Keys)
+        foreach (var path in paths)
         {
-            pending.TryRemove(path, out _);
             var absolute = project.Resolve(path);
             var attrs = Attributes(absolute);
-            if ((attrs & (FileAttributes.ReparsePoint | FileAttributes.Directory)) == FileAttributes.Directory
-                && !project.IsLink(path))
-            {
-                await StageAsync(path, batch, ct);
-                foreach (var descendant in Files(absolute))
-                    await StageAsync(descendant, batch, ct);
-                continue;
-            }
-
             await StageAsync(path, batch, ct);
-            if (attrs is null)
-                foreach (var descendant in store.Descendants(path))
-                    await StageAsync(descendant, batch, ct);
+            if (attrs is { } present && (present & FileAttributes.Directory) == 0)
+                continue;
+            var descendants = IsDirectory(path, attrs) ? Files(absolute, ct) : store.Descendants(path);
+            foreach (var descendant in descendants)
+                await StageAsync(descendant, batch, ct);
         }
         await ApplyAsync(batch, ct);
+    }
+
+    private bool IsDirectory(string path, FileAttributes? attrs)
+    {
+        if ((attrs & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != FileAttributes.Directory)
+            return false;
+        try { return !project.IsLink(path); }
+        catch (FileNotFoundException) { return false; }
+        catch (DirectoryNotFoundException) { return false; }
     }
 
     private async Task StageAsync(string path, List<PendingFile> batch, CancellationToken ct, bool missing = false)
@@ -226,6 +245,7 @@ internal sealed class Indexer : IDisposable
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             Report(path, ex);
+            Queue(path);
         }
         if (batch.Count == GroupSize)
             await ApplyAsync(batch, ct);
@@ -258,28 +278,22 @@ internal sealed class Indexer : IDisposable
             if (current?.Hash != file.Document?.Hash)
                 Queue(file.Path);
             else
-            {
                 store.Replace(file.Path, recipe, file.Document, file.Chunks);
-                if (!initialScanComplete && file.Chunks.Length != 0)
-                    IndexReady();
-            }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             Report(file.Path, ex);
+            Queue(file.Path);
         }
     }
 
-    private void IndexReady()
+    private string Report(string context, Exception ex)
     {
-        firstIndexError = null;
-        firstIndex.TrySetResult();
-    }
-
-    private void Report(string context, Exception ex)
-    {
-        error = $"{context}: {ex.Message}";
-        Console.Error.WriteLine($"mvec: {error}");
+        var message = $"{context}: {ex.Message}";
+        error = message;
+        try { Console.Error.WriteLine($"mvec: {message}"); }
+        catch (IOException) { }
+        return message;
     }
 
     public void Dispose() => watcher.Dispose();

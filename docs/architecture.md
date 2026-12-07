@@ -1,21 +1,32 @@
 # mvec index ownership and data flow
 
 ```text
-watcher + recovery scan  -> index worker -> batched document embeddings
-                                           |
-                                           v
-                           SQLite WAL: file version + chunks + live Vec1
-                                           ^
-                                           |
-clients -> local IPC -> query embedding -> committed read snapshot
+filesystem events -> pending work
+                           |
+                           v
+search or graceful exit -> index update -> document embeddings -> SQLite/Vec1
+search: wait for index update -> query embedding -> committed SQLite/Vec1 hits
 
-clients -> summary request -> versioned SQLite cache -> Responses API only on miss
+summary request -> versioned SQLite cache -> Responses API only on miss
 ```
 
-- The daemon lock is held for the lifetime of the process. The watcher queues
-  project-relative paths, not inferred mutations. A single maintenance worker
-  reads their current contents; startup, watcher overflow and the timer reconcile
-  against the filesystem. Directory events expand to their descendants.
+- The daemon holds the index lock for the lifetime of the process. The watcher
+  records project-relative paths, not inferred mutations, and does no embedding
+  work. The next update reads the current contents and expands directory events
+  to their descendants. Startup, watcher overflow and an elapsed recovery
+  interval make a full filesystem reconciliation due at the next update.
+  [`FileSystemWatcher`](https://learn.microsoft.com/en-us/dotnet/api/system.io.filesystemwatcher#remarks)
+  may report several events for a single operation or drop events on overflow.
+- A valid search triggers an index update and waits for it before reading hits.
+  A pass takes the paths observed by the watcher at its start, plus a full
+  scan when reconciliation is due. A notification from a concurrent write can
+  arrive after the pass starts, even if the caller issued the search after the
+  write. These paths remain pending for a subsequent pass rather than keeping
+  the current pass open. Concurrent searches can share an update. Refresh
+  failures preserve committed data and leave work for the next trigger. With
+  no pending work or reconciliation, searches only need their query embedding
+  and a committed read snapshot. Status and summary requests leave index work
+  pending.
 - CLI and MCP try the existing local endpoint first. On a miss, a separate
   launch lock coalesces concurrent starts without transferring index ownership
   to the client. The client starts the same binary with private stdio and, on
@@ -26,14 +37,14 @@ clients -> summary request -> versioned SQLite cache -> Responses API only on mi
   list limits the child to its redirected stdio and leaves the caller's pipe
   flags unchanged. Unix keeps the default inheritance behavior.
 - A background daemon retires after 900 seconds between requests by default.
-  In-flight requests keep it alive; watcher and reconciliation activity do
-  not. Retirement closes the listener, drains accepted clients, and then
-  cancels the index worker while still holding the index lock. On an observed
-  config edit the old daemon rejects new work before dispatch, so the client
-  can safely reconnect and retry without replaying a provider call. A cold
-  search on an empty index waits for the first searchable commit or scan
-  result; a resumed daemon can serve its existing committed snapshot during
-  reconciliation.
+  In-flight requests keep it alive; recording watcher events does not.
+  Retirement closes the listener, drains accepted clients, and attempts a
+  final update while still holding the index lock, requesting cancellation
+  after 10 seconds. Forced termination relies on reconciliation at the next
+  daemon's first update. On an observed config edit the old daemon rejects new
+  work before dispatch; the client can reconnect without replaying a provider
+  call. Pending changes are left for the replacement's first update so they
+  are processed with the new file selection and embedding configuration.
 - The file hash covers original bytes. Chunk hashes cover the decoded text
   actually sent to the provider. The chunk recipe is part of the per-file
   index identity and does not change the embedding cache's identity. Recheck
@@ -52,9 +63,10 @@ clients -> summary request -> versioned SQLite cache -> Responses API only on mi
   SQLite do not share a transaction); subsequent watcher events reconcile it.
 - [Vec1](https://sqlite.org/vec1doc.html) supports packed flat exact search
   and trained inverted-file (IVF) search. mvec uses full-precision cosine
-  comparison in both modes, with IVF partition pruning for ANN. The initial
-  model is trained once in the background when configured and large enough,
-  using a bounded sample, and changes to the vectors thereafter are incremental.
+  comparison in both modes, with IVF partition pruning for ANN. A search-driven
+  update trains the initial model once when configured and large enough, using
+  a bounded sample. Exit flushes update the vectors without training a new
+  model. Changes to the vectors after training are incremental.
   Exact remains the default. [The Faiss vector search library](https://arxiv.org/abs/2401.08281)
   explains the same IVF recall/work trade-off and the additional loss from
   quantization. We do not quantize by default or add a separate ANN service:
@@ -72,6 +84,18 @@ clients -> summary request -> versioned SQLite cache -> Responses API only on mi
   cached summary by hash after a move. The writer uses the regular SQLite
   tables only. It is not invoked by the watcher.
 
+## Edit-burst measurement
+
+A Linux x64 Native AOT comparison against `9a3c18e` used a loopback embedding
+provider and a warm one-file index. Twelve distinct versions of that file
+were saved 125 ms apart, followed by a 250 ms quiet period and eight concurrent
+searches. The eager index submitted 12 document inputs before search; the
+on-demand index submitted zero before search and one in total. Both submitted
+eight query inputs and all eight searches returned the final version. This
+measures provider input counts for a burst of saves, not provider latency or
+the savings when searches are interleaved with every save.
+
+## ChatGPT session
 
 The ChatGPT OAuth session is separate from SQLite, the embedding key, and the
 summary cache. The browser return goes to a short-lived loopback listener.

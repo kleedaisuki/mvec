@@ -2,6 +2,8 @@ namespace Mvec;
 
 internal static class Daemon
 {
+    private static readonly TimeSpan FlushBudget = TimeSpan.FromSeconds(10);
+
     public static async Task RunAsync(Project project, CancellationToken ct, ChatGptEndpoints? chatGptEndpoints = null,
         bool background = false)
     {
@@ -30,7 +32,7 @@ internal static class Daemon
     private static async Task RunServiceAsync(Project project, ChatGptEndpoints? chatGptEndpoints, bool background,
         CancellationToken ct)
     {
-        var configTime = background ? File.GetLastWriteTimeUtc(project.ConfigPath) : default;
+        var configTime = File.GetLastWriteTimeUtc(project.ConfigPath);
         var config = Config.Load(project);
         using var http = new HttpClient(new SocketsHttpHandler
         {
@@ -43,22 +45,25 @@ internal static class Daemon
         using var summaries = new Summaries(project, config, store,
             new ChatGptSummary(http, new ChatGptOAuth(project, http, endpoints), endpoints));
         using var indexer = new Indexer(project, config.Index, store, embeddings);
-        var coldIndex = background && !store.HasSearchableChunks();
         var idle = background ? TimeSpan.FromSeconds(config.Daemon.IdleSeconds) : Timeout.InfiniteTimeSpan;
-        using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        using var indexing = new CancellationTokenSource();
         using var reload = new CancellationTokenSource();
-        var service = Ipc.ServeAsync(project, DispatchAsync, idle, stop.Token, reload.Token);
-        var maintenance = Task.Run(() => indexer.RunAsync(stop.Token), CancellationToken.None);
+        var drained = false;
         try
         {
-            await await Task.WhenAny(service, maintenance);
+            await Ipc.ServeAsync(project, DispatchAsync, idle, ct, reload.Token);
+            drained = true;
         }
-        catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
         finally
         {
-            await stop.CancelAsync();
-            try { await Task.WhenAll(service, maintenance); }
-            catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+            // A replacement daemon reconciles under the new provider and path exclusions.
+            var flush = drained && !reload.IsCancellationRequested
+                && File.GetLastWriteTimeUtc(project.ConfigPath) == configTime;
+            if (flush)
+                indexing.CancelAfter(FlushBudget);
+            else
+                await indexing.CancelAsync();
+            await indexer.StopAsync(flush, indexing.Token);
         }
 
         async Task<Reply> DispatchAsync(Request request, CancellationToken token)
@@ -102,7 +107,7 @@ internal static class Daemon
             if (k is < 1 or > 100 || request.Mode is not (null or "exact" or "ann")
                 || string.IsNullOrWhiteSpace(request.Query) || request.Query.Length > 16000)
                 return Reply.Fail("invalid_request", "search requires a query of 1–16000 characters, top_k of 1–100 and mode exact or ann.");
-            if (coldIndex && await indexer.FirstIndexAsync(token) is { } failure)
+            if (await indexer.RefreshAsync(indexing.Token).WaitAsync(token) is { } failure)
                 return Reply.Fail("indexing_failed", failure);
             var vector = (await embeddings.GetAsync([request.Query], query: true, token))[0];
             return Reply.From(store.Search(vector, k, request.Mode), Wire.Default.SearchReply);

@@ -38,6 +38,13 @@ Successful replies are `{"ok":true,"result":...}`. Unsuccessful replies are
 
 ## Search results
 
+A valid search waits for an index update before querying committed rows. The
+update processes paths observed by the watcher at the start of the pass and
+performs a reconciliation if due, including on the daemon's first update.
+Concurrent searches can share an update. If the refresh fails, the request
+returns `indexing_failed`; committed data stays available for a later search,
+which retries the remaining work.
+
 ```json
 {
   "ok": true,
@@ -62,9 +69,10 @@ Hits are sorted by descending cosine similarity (scores are in [-1, 1]),
 one best chunk per file, with root-relative slash-separated paths. `top_k`
 defaults to 10 and must be from 1 to 100. Offsets are zero-based UTF-16 code
 units of decoded text (excluding BOM), with an exclusive end. Lines are
-one-based and inclusive. Locations are from the committed snapshot, which can
-be behind the filesystem while the daemon is updating it. ANN may return fewer
-files than requested if the probed buckets/candidate limit do not contain enough
+one-based and inclusive. Locations refer to the committed snapshot. A file
+notification delivered after the update starts can be picked up on a later pass,
+even for a write that preceded the search request. ANN may return fewer files
+than requested if the probed buckets/candidate limit do not contain enough
 distinct paths. An untrained ANN project returns exact hits and reports
 `mode:"exact"`; clients may request exact results from a trained index as well.
 
@@ -72,7 +80,10 @@ distinct paths. An untrained ANN project returns exact hits and reports
 
 Status reports `files`, `chunks`, active `vectors`, current `mode`, the
 native `vec1` build information, `initial_scan_complete`, `busy`,
-`pending_paths` and `last_error` when present.
+`pending_paths` and `last_error` when present. `busy` reports an active update;
+`pending_paths` counts paths waiting to be processed. An initial or recovery
+scan can still be due with zero pending paths. Status and summary requests do
+not start an index update.
 
 Summary results contain `path`, `document_hash`, `summary_hash`, `summary` and
 `cache` (`exact`, `small_change`, `generated`, `superseded`, or `miss`).

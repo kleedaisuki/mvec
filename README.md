@@ -1,9 +1,10 @@
 # mvec
 
-mvec is a project-local semantic index daemon. It watches project files,
-embeds changed text in the background, and lets CLI, MCP and other clients
-query one committed SQLite/Vec1 index. It does not parse code into symbols or
-run agent workflows. Document summaries are opt-in and generated only on request.
+mvec is a project-local semantic index daemon. It records file changes as they
+happen and updates one shared SQLite/Vec1 index on search or graceful shutdown.
+CLI, MCP and other clients query the same index. It does not parse code into
+symbols or run agent workflows. Document summaries are opt-in and generated
+only on request.
 
 ## Quick start
 
@@ -23,17 +24,25 @@ mvec status
 
 Run commands from the project (or anywhere with `--project DIR`). The first
 search, status or summary request launches the project's daemon if needed.
-On a new index, search waits for the first searchable data; results may still
-be partial until `mvec status` reports `initial_scan_complete`. The daemon
-exits after 15 minutes without client activity by default. It reopens the
-committed index and reconciles offline changes on the next request.
+Search waits for the pending index update before retrieving hits. The first
+update after startup also reconciles changes made while the daemon was offline.
+Between searches, the watcher records changed paths without embedding their
+contents, so several saves can collapse into a single update. Concurrent
+searches share index work; each search still embeds its own query. Status and
+summary requests do not start an index update.
+
+After 15 minutes without client activity by default, the daemon attempts a
+final update before exiting. Like a graceful foreground stop, it requests
+cancellation of that update after 10 seconds. After a forced stop, the next
+daemon reopens the committed index and reconciles remaining changes on its
+first update.
 
 The background process inherits the environment of the command that starts
 it. Set embedding credentials in the shell or MCP client's environment
 before the first index command. Diagnostics from the latest background run
-are in `.mvec/daemon.log`. For continuous indexing or foreground diagnostics,
-you can still run `mvec serve` explicitly. Use local storage: only the daemon
-opens the SQLite database, which uses WAL shared memory.
+are in `.mvec/daemon.log`. Use `mvec serve` for foreground diagnostics or to
+keep the watcher and local endpoint open between searches. Use local storage:
+only the daemon opens the SQLite database, which uses WAL shared memory.
 
 ### Output formats
 
@@ -61,7 +70,7 @@ out of version control.
 | | `batch_size`, `endpoint` | Maximum inputs per embedding request. An optional HTTPS endpoint overrides the provider URL; loopback HTTP is supported for local testing. |
 | `search` | `mode`, `train_min_vectors` | `exact` (default) or `ann`. An ANN project uses exact results until its first trained index is committed. |
 | | `probe`, `candidates` | Fraction of ANN buckets to probe and candidate multiplier. Larger values trade CPU for recall; request `--mode exact` to bypass ANN. |
-| `index` | `chunk_chars`, `max_file_bytes`, `reconcile_seconds` | Target characters per chunk, per-file byte limit, recovery scan interval. File watcher updates do not wait for this interval. |
+| `index` | `chunk_chars`, `max_file_bytes`, `reconcile_seconds` | Target characters per chunk, per-file byte limit, and elapsed time after which the next index update does a recovery scan. The interval itself starts no work. |
 | | `exclude` | Extra basename patterns (`*` and `?`) matched against any path component. |
 | `summary` | `enabled`, `model` | Off by default. Set an account-available ChatGPT model slug; see `mvec models`. |
 | | `change_threshold`, `max_chars` | Fraction of changed text that triggers regeneration on request, and summary input size limit. |

@@ -15,6 +15,7 @@ internal sealed class Journey(string executable, string scratch)
 {
     private readonly ConcurrentDictionary<string, int> indexed = new();
     private readonly ConcurrentDictionary<string, Gate> gates = new();
+    private readonly ConcurrentDictionary<string, byte> failNextDocument = new();
     private int routerCalls;
     private int voyageCalls;
     private int largestBatch;
@@ -44,11 +45,12 @@ internal sealed class Journey(string executable, string scratch)
         try
         {
             await ActivationAsync(Path.Join(working, "auto"));
+            await DeferredAsync(Path.Join(working, "defer"));
             await ExactAsync(Path.Join(working, "exact"));
             await ApproximateAsync(Path.Join(working, "ann"));
             await SummaryAsync(Path.Join(working, "oauth"), chat);
             Check(routerCalls > 0 && voyageCalls > 0 && largestBatch > 1, "both provider adapters and batching exercised");
-            Console.WriteLine("mvec journey passed: auto-start, idle retirement, exact and ANN, concurrent snapshots, deduplication, rename/delete, restart, isolation, summaries and MCP");
+            Console.WriteLine("mvec journey passed: auto-start, deferred watcher updates, shared search refresh, retry on demand, shutdown flush, exact and ANN, deduplication, rename/delete, restart, isolation, summaries and MCP");
         }
         finally { Directory.Delete(working, recursive: true); }
     }
@@ -56,6 +58,8 @@ internal sealed class Journey(string executable, string scratch)
     private async Task ActivationAsync(string root)
     {
         const string coldText = "AUTOCOLD The compiler generates native instructions.";
+        const string idleText = "IDLEFLUSH A saved document with no subsequent search.";
+        const string offlineText = "A document added while the daemon was stopped.";
         await InitAsync(root, "openrouter", "exact");
         var project = new Project(root);
         File.AppendAllText(project.ConfigPath, "\n\n[daemon]\nidle_seconds = 2\n");
@@ -64,14 +68,12 @@ internal sealed class Journey(string executable, string scratch)
         Directory.CreateDirectory(nested);
         await using (var firstBatch = Hold("AUTOCOLD"))
         {
-            var concurrent = Task.WhenAll(Enumerable.Range(0, 4).Select(_ => RunAsync(root, "status")));
-            // Keep a client waiting while the cold index makes its first provider request.
-            var firstSearch = SearchAsync(nested, coldText, 1);
+            var searches = Enumerable.Range(0, 4).Select(_ => SearchAsync(nested, coldText, 1)).ToArray();
             try { await firstBatch.Arrived.Task.WaitAsync(TimeSpan.FromSeconds(10)); }
             catch (TimeoutException)
             {
-                foreach (var status in await concurrent)
-                    Console.Error.WriteLine($"cold status exited {status.Exit}: {status.Out}{status.Err}");
+                var status = await RunAsync(root, "status");
+                Console.Error.WriteLine($"cold status exited {status.Exit}: {status.Out}{status.Err}");
                 if (File.Exists(project.DaemonLog))
                 {
                     using var log = new StreamReader(new FileStream(project.DaemonLog, FileMode.Open, FileAccess.Read, FileShare.ReadWrite));
@@ -79,22 +81,38 @@ internal sealed class Journey(string executable, string scratch)
                 }
                 throw;
             }
-            foreach (var status in await concurrent)
-                Check(status.Exit == 0, $"cold status exited {status.Exit}: {status.Out}{status.Err}");
             // The first request remains active beyond the idle timeout.
             await Task.Delay(TimeSpan.FromSeconds(3));
-            Check(!firstSearch.IsCompleted, "first search waits for searchable data");
+            Check(searches.All(search => !search.IsCompleted) && indexed[coldText] == 1,
+                "concurrent searches wait on one cold embedding batch");
+            Check(Busy(await CallAsync(root, true, "status")), "status stays responsive during search indexing");
             using (var owner = DaemonLock.TryAcquire(project))
                 Check(owner is null, "an in-flight search keeps the daemon alive");
             firstBatch.Release();
-            Check(ChunkAt(await firstSearch, "lowering.md") == coldText && indexed[coldText] == 1,
-                "concurrent cold clients share one index, including project discovery from a subdirectory");
+            var results = await Task.WhenAll(searches);
+            Check(results.All(result => ChunkAt(result, "lowering.md") == coldText) && indexed[coldText] == 1,
+                "a shared cold refresh is searchable from a subdirectory");
         }
 
-        await WaitForIdleExitAsync(project);
-        Write(root, "offline.md", "A document added while the daemon was stopped.");
+        await using (var finalBatch = Hold("IDLEFLUSH"))
+        {
+            Write(root, "idle.md", idleText);
+            var pending = await WaitAsync(root, "idle edit queued", HasPending);
+            Check(!Busy(pending) && Count(pending, "files") == 1 && !finalBatch.Arrived.Task.IsCompleted,
+                "a watched change queues without starting a document embedding");
+            await finalBatch.Arrived.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            using (var owner = DaemonLock.TryAcquire(project))
+                Check(owner is null, "idle flush retains index ownership");
+            finalBatch.Release();
+            await WaitForIdleExitAsync(project);
+        }
+        Write(root, "offline.md", offlineText);
+        var retired = await CallAsync(root, true, "status");
+        Check(Count(retired, "files") == 2 && !Complete(retired)
+            && indexed[idleText] == 1 && !indexed.ContainsKey(offlineText),
+            "idle retirement persisted its pending file and status leaves offline edits untouched");
         await TestMcpAsync(root);
-        await WaitPathsAsync(root, "MCP activation reconciles offline changes", "lowering.md", "offline.md");
+        await WaitPathsAsync(root, "MCP activation reconciles offline changes", "idle.md", "lowering.md", "offline.md");
 
         var config = File.ReadAllText(project.ConfigPath);
         File.WriteAllText(project.ConfigPath, config.Replace("enabled = true", "enabled = false", StringComparison.Ordinal));
@@ -123,6 +141,46 @@ internal sealed class Journey(string executable, string scratch)
         throw new TimeoutException("The background daemon did not release the index lock when idle.");
     }
 
+    private async Task DeferredAsync(string project)
+    {
+        const string baseline = "Burst baseline";
+        const string interim = "Burst intermediate edit";
+        const string final = "Burst final saved content";
+        const string retry = "Retry this document after a provider failure";
+        await InitAsync(project, "openrouter", "exact", reconcileSeconds: 1);
+        Write(project, "burst.md", baseline);
+        await using var daemon = await StartDaemonAsync(project);
+        Check(ChunkAt(await SearchAsync(project, baseline, 1), "burst.md") == baseline, "baseline is searchable");
+
+        Write(project, "burst.md", interim);
+        await WaitAsync(project, "intermediate edit queued", HasPending);
+        Write(project, "burst.md", final);
+        await Task.Delay(TimeSpan.FromMilliseconds(1200));
+        var summary = await CallAsync(project, true, "summary", "burst.md", "--cache-only");
+        var pending = await CallAsync(project, true, "status");
+        Check(Text(summary, "cache") == "miss" && !Busy(pending) && HasPending(pending)
+            && !indexed.ContainsKey(interim) && !indexed.ContainsKey(final),
+            "watcher notifications, elapsed reconciliation interval, status and summary do not embed edits");
+        Check(ChunkAt(await SearchAsync(project, final, 1), "burst.md") == final
+            && indexed[final] == 1 && !indexed.ContainsKey(interim), "search embeds only the final saved version of a burst");
+        var reads = await Task.WhenAll(Enumerable.Range(0, 6).Select(_ => SearchAsync(project, final, 1)));
+        Check(reads.All(result => ChunkAt(result, "burst.md") == final) && indexed[final] == 1,
+            "a burst of searches with unchanged files does not send document embeddings");
+
+        Write(project, "retry.md", retry);
+        await WaitAsync(project, "retry edit queued", HasPending);
+        Check(failNextDocument.TryAdd(retry, 0), "inject a one-shot provider failure");
+        var failed = await RunAsync(project, "search", retry);
+        Check(failed.Exit == 1 && Text(Parse(failed.Out).GetProperty("error"), "code") == "indexing_failed",
+            "the triggering search reports a failed index update");
+        await Task.Delay(TimeSpan.FromMilliseconds(1200));
+        var afterFailure = await CallAsync(project, true, "status");
+        Check(!Busy(afterFailure) && Count(afterFailure, "files") == 1 && indexed[retry] == 1,
+            "failed work leaves prior commits intact and is not retried until requested");
+        Check(ChunkAt(await SearchAsync(project, retry, 2), "retry.md") == retry && indexed[retry] == 2,
+            "the next search retries and publishes failed work");
+    }
+
     private async Task ExactAsync(string project)
     {
         await InitAsync(project, "openrouter", "exact");
@@ -132,14 +190,15 @@ internal sealed class Journey(string executable, string scratch)
         Write(project, "docs.txt", new string('x', 127) + "\n" + Summary);
         Write(project, "secrets.env", "Not part of the semantic index");
         File.WriteAllBytes(Path.Join(project, "binary.dat"), [0, 1, 2]);
-        JsonElement stable;
         await using (var daemon = await StartDaemonAsync(project))
         {
-            stable = await WaitAsync(project, "initial exact index",
-                s => Complete(s) && Count(s, "files") == 3 && Count(s, "chunks") == 4);
-            Check(Count(stable, "vectors") == 3 && indexed[Initial] == 1, "cross-file content reused");
-
+            var before = await CallAsync(project, true, "status");
+            Check(Count(before, "files") == 0 && !Complete(before) && !Busy(before) && !indexed.ContainsKey(Initial),
+                "foreground serve and status leave the initial scan queued");
             var initial = await SearchAsync(project, Initial, 2);
+            var stable = await CallAsync(project, true, "status");
+            Check(Complete(stable) && Count(stable, "files") == 3 && Count(stable, "chunks") == 4
+                && Count(stable, "vectors") == 3 && indexed[Initial] == 1, "search commits the initial scan and reuses duplicate content");
             Check(Hits(initial).Length == 2 && Hits(initial).All(h => Text(h, "chunk") == Initial), "top-k keeps duplicate files");
             var located = Hits(await SearchAsync(project, Summary, 3)).Single(h => Text(h, "path") == "docs.txt");
             Check(Text(located, "chunk") == Summary && Count(located, "start_line") == 2
@@ -148,22 +207,17 @@ internal sealed class Journey(string executable, string scratch)
 
             await CallAsync(project, false, "serve");
             await using (var a = Hold("V2GATE"))
-            await using (var b = Hold("V3GATE"))
             {
                 Write(project, "src/lower.md", V2);
+                await WaitAsync(project, "in-flight test edit queued", HasPending);
+                var updating = SearchAsync(project, V2, 3);
                 await a.Arrived.Task.WaitAsync(TimeSpan.FromSeconds(25));
-                var readers = await Task.WhenAll(Enumerable.Range(0, 6).Select(_ => SearchAsync(project, Initial, 3)));
-                Check(readers.All(result => ChunkAt(result, "src/lower.md") == Initial),
-                    "readers do not wait for a background HTTP request");
                 Write(project, "src/lower.md", V3);
                 a.Release();
-                await b.Arrived.Task.WaitAsync(TimeSpan.FromSeconds(25));
-                Check(ChunkAt(await SearchAsync(project, Initial, 3), "src/lower.md") == Initial,
-                    "superseded provider response never became the current file version");
-                b.Release();
-                await WaitAsync(project, "final version committed",
-                    s => !s.GetProperty("busy").GetBoolean() && Count(s, "vectors") == 4);
-                Check(ChunkAt(await SearchAsync(project, V3, 3), "src/lower.md") == V3, "final version is searchable");
+                Check(ChunkAt(await updating, "src/lower.md") == Initial && !indexed.ContainsKey(V3),
+                    "superseded input never commits and newer work waits for another trigger");
+                Check(ChunkAt(await SearchAsync(project, V3, 3), "src/lower.md") == V3 && indexed[V3] == 1,
+                    "the next search applies the edit made during the prior refresh");
             }
 
             File.Move(Path.Join(project, "src/duplicate.md"), Path.Join(project, "renamed.md"));
@@ -171,9 +225,12 @@ internal sealed class Journey(string executable, string scratch)
             await WaitPathsAsync(project, "rename and directory move", "renamed.md", "moved/lower.md", "docs.txt");
             Check(indexed[Initial] == 1 && indexed[V3] == 1, "moves do not re-embed");
             File.Delete(Path.Join(project, "renamed.md"));
-            await WaitAsync(project, "delete", s => Count(s, "files") == 2 && Count(s, "vectors") == 3);
+            await WaitAsync(project, "deleted path queued", HasPending);
             Check(Count(await CallAsync(project, true, "search", "something", "--top-k", "100"), "hits") == 2,
                 "top-k returns available distinct files when the index is smaller");
+            var afterDelete = await CallAsync(project, true, "status");
+            Check(Count(afterDelete, "files") == 2 && Count(afterDelete, "vectors") == 3,
+                "search removes paths deleted since the last refresh");
 
             var miss = await CallAsync(project, true, "summary", "docs.txt", "--cache-only");
             Check(Text(miss, "cache") == "miss", "cache-only summary works without a ChatGPT login");
@@ -188,15 +245,21 @@ internal sealed class Journey(string executable, string scratch)
         Write(project, "offline.md", Offline);
         await using var hold = Hold("OFFLINE");
         await using var reopened = await StartDaemonAsync(project);
+        var previous = await CallAsync(project, true, "status");
+        Check(Count(previous, "files") == 2 && !Complete(previous) && !hold.Arrived.Task.IsCompleted,
+            "restart opens the durable index and defers reconciliation until search");
+        var waiting = SearchAsync(project, V3, 100);
         await hold.Arrived.Task.WaitAsync(TimeSpan.FromSeconds(25));
-        var previous = await SearchAsync(project, V3, 2);
-        Check(ChunkAt(previous, "moved/lower.md") == V3, "durable snapshot usable during restart reconciliation");
+        Check(!waiting.IsCompleted, "warm search waits for offline changes to be indexed");
         hold.Release();
-        await WaitPathsAsync(project, "restart reconciles offline changes", "moved/lower.md", "offline.md");
+        var refreshed = await waiting;
+        Check(ChunkAt(refreshed, "moved/lower.md") == V3 && ChunkAt(refreshed, "offline.md") == Offline
+            && ChunkAt(refreshed, "docs.txt") is null, "restart reconciliation preserves unchanged data and applies offline edits");
     }
 
     private async Task SummaryAsync(string projectPath, OAuthFixture fixture)
     {
+        const string revised = "A new optimizer repairs invalid branches and simplifies control flow.";
         await InitAsync(projectPath, "openrouter", "exact");
         Write(projectPath, "summary.txt", Summary);
         var project = new Project(projectPath);
@@ -210,7 +273,9 @@ internal sealed class Journey(string executable, string scratch)
             var daemon = Daemon.RunAsync(project, stop.Token, fixture.Endpoints);
             try
             {
-                await WaitAsync(projectPath, "OAuth summary daemon", Complete);
+                var existingEmbeddings = indexed.GetValueOrDefault(Summary);
+                var before = await CallAsync(projectPath, true, "status");
+                Check(!Complete(before) && Count(before, "files") == 0, "summary fixture starts with a deferred index");
                 Check(fixture.Summaries == 0 && fixture.Refreshes == 0, "file indexing doesn't use the ChatGPT session");
                 var fresh = await CallAsync(projectPath, true, "summary", "summary.txt");
                 var cached = await CallAsync(projectPath, true, "summary", "summary.txt");
@@ -221,7 +286,7 @@ internal sealed class Journey(string executable, string scratch)
                 var minor = await CallAsync(projectPath, true, "summary", "summary.txt");
                 Check(Text(minor, "cache") == "small_change" && Text(minor, "summary_hash") != Text(minor, "document_hash")
                     && fixture.Summaries == 1, "small edit reuses a versioned summary");
-                Write(projectPath, "summary.txt", "A new optimizer repairs invalid branches and simplifies control flow.");
+                Write(projectPath, "summary.txt", revised);
                 fixture.Interrupt = true;
                 var interrupted = await RunAsync(projectPath, "summary", "summary.txt");
                 Check(interrupted.Exit == 1 && Text(await CallAsync(projectPath, true, "summary", "summary.txt", "--cache-only"), "cache") == "miss",
@@ -229,13 +294,17 @@ internal sealed class Journey(string executable, string scratch)
                 fixture.Interrupt = false;
                 var major = await CallAsync(projectPath, true, "summary", "summary.txt");
                 Check(Text(major, "cache") == "generated" && fixture.Summaries == 3, "large edit regenerates only on request");
+                Check(indexed.GetValueOrDefault(Summary) == existingEmbeddings && !indexed.ContainsKey(revised),
+                    "summary generation and status never send document embeddings");
                 Check((await oauth.ModelsAsync(ct)).Single().Slug == OAuthFixture.Model, "account-specific list uses the same authorization");
                 Check(await oauth.SignOutAsync(ct) && fixture.Revocations == 1, "logout revokes the rotated token");
             }
             finally { await stop.CancelAsync(); await daemon; }
         }
         await using var restarted = await StartDaemonAsync(projectPath);
-        await WaitAsync(projectPath, "summary cache restart", Complete);
+        var persisted = await CallAsync(projectPath, true, "status");
+        Check(Count(persisted, "files") == 1 && !Complete(persisted) && indexed[revised] == 1,
+            "graceful foreground cancellation persisted the final document without a search");
         var restart = await CallAsync(projectPath, true, "summary", "summary.txt");
         Check(Text(restart, "cache") == "exact" && fixture.Summaries == 3, "summary stays cached after restart and logout");
     }
@@ -247,25 +316,29 @@ internal sealed class Journey(string executable, string scratch)
             Write(project, $"doc-{i:00}.md", $"Cluster-{i % 8} synthetic vector group; document {i:00}.");
         await using (var daemon = await StartDaemonAsync(project))
         {
-            await WaitAsync(project, "ANN trained", s => Complete(s) && Text(s, "mode") == "ann" && Count(s, "files") == 48);
             var ann = await SearchAsync(project, "Cluster-4", 1);
+            var trained = await CallAsync(project, true, "status");
+            Check(Complete(trained) && Text(trained, "mode") == "ann" && Count(trained, "files") == 48,
+                "first search trains a ready ANN index");
             var exact = await SearchAsync(project, "Cluster-4", 1, "exact");
             Check(Text(ann, "mode") == "ann" && Text(exact, "mode") == "exact"
                 && Text(Hits(ann).Single(), "chunk").StartsWith("Cluster-4", StringComparison.Ordinal)
                 && Text(Hits(exact).Single(), "chunk").StartsWith("Cluster-4", StringComparison.Ordinal), "trained ANN and exact escape hatch");
             File.Delete(Path.Join(project, Text(Hits(ann).Single(), "path")));
             Write(project, "added.md", "Cluster-7 addition to the trained index.");
-            await WaitAsync(project, "trained index updated in place",
-                s => !s.GetProperty("busy").GetBoolean() && Count(s, "files") == 48 && indexed.ContainsKey("Cluster-7 addition to the trained index."));
+            await WaitAsync(project, "ANN deletion and insertion queued", s => Count(s, "pending_paths") >= 2);
             var updated = await SearchAsync(project, "Cluster-7 addition to the trained index.", 8);
             Check(Hits(updated).Any(h => Text(h, "path") == "added.md"), "ANN includes incremental insert");
+            Check(Count(await CallAsync(project, true, "status"), "files") == 48,
+                "ANN applies insertion and deletion within the same refresh");
         }
         await using var restart = await StartDaemonAsync(project);
-        var persisted = await WaitAsync(project, "persisted ANN", s => Complete(s) && Count(s, "vectors") == 48);
-        Check(Text(persisted, "mode") == "ann", "ANN model survives restart");
+        var persisted = await CallAsync(project, true, "status");
+        Check(Text(persisted, "mode") == "ann" && Count(persisted, "vectors") == 48 && !Complete(persisted),
+            "ANN model survives restart before the deferred pass");
     }
 
-    private async Task InitAsync(string project, string provider, string mode)
+    private async Task InitAsync(string project, string provider, string mode, int reconcileSeconds = 300)
     {
         Directory.CreateDirectory(project);
         await RunAsync(project, "init");
@@ -288,6 +361,7 @@ internal sealed class Journey(string executable, string scratch)
 
             [index]
             chunk_chars = 128
+            reconcile_seconds = {{reconcileSeconds}}
 
             [summary]
             enabled = true
@@ -331,6 +405,11 @@ internal sealed class Journey(string executable, string scratch)
                     gate.Arrived.TrySetResult();
                     await gate.Released.Task.WaitAsync(context.RequestAborted);
                 }
+            }
+            if (texts.Any(text => failNextDocument.TryRemove(text, out _)))
+            {
+                context.Response.StatusCode = StatusCodes.Status503ServiceUnavailable;
+                return;
             }
         }
         var data = texts.Select((text, index) => new { index, embedding = Vector(text, dimension.GetInt32()) }).Reverse();
@@ -527,8 +606,9 @@ internal sealed class Journey(string executable, string scratch)
         return e.ValueKind == JsonValueKind.Array ? e.GetArrayLength() : e.GetInt64();
     }
     private static string Text(JsonElement parent, string? key = null) => (key is null ? parent : parent.GetProperty(key)).GetString()!;
-    private static bool Complete(JsonElement status) => status.GetProperty("initial_scan_complete").GetBoolean()
-        && !status.GetProperty("busy").GetBoolean();
+    private static bool Busy(JsonElement status) => status.GetProperty("busy").GetBoolean();
+    private static bool Complete(JsonElement status) => status.GetProperty("initial_scan_complete").GetBoolean() && !Busy(status);
+    private static bool HasPending(JsonElement status) => Count(status, "pending_paths") > 0;
     private static void Check(bool condition, string description)
     {
         if (!condition)
