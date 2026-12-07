@@ -65,6 +65,8 @@ internal sealed class Journey(string executable, string scratch)
         await using (var firstBatch = Hold("AUTOCOLD"))
         {
             var concurrent = Task.WhenAll(Enumerable.Range(0, 4).Select(_ => RunAsync(root, "status")));
+            // Keep a client waiting while the cold index makes its first provider request.
+            var firstSearch = SearchAsync(nested, coldText, 1);
             try { await firstBatch.Arrived.Task.WaitAsync(TimeSpan.FromSeconds(10)); }
             catch (TimeoutException)
             {
@@ -77,7 +79,6 @@ internal sealed class Journey(string executable, string scratch)
                 }
                 throw;
             }
-            var firstSearch = SearchAsync(nested, coldText, 1);
             foreach (var status in await concurrent)
                 Check(status.Exit == 0, $"cold status exited {status.Exit}: {status.Out}{status.Err}");
             // The first request remains active beyond the idle timeout.

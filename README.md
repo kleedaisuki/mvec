@@ -147,9 +147,10 @@ results (locations only for search) instead of the default JSON result body.
 
 ## Build and run the journey
 
-Install .NET 10 SDK, CMake, and the platform compiler/linker for
+Install the .NET 11 SDK, CMake, and the platform compiler/linker for
 [Native AOT](https://learn.microsoft.com/dotnet/core/deploying/native-aot/)
 (Clang on Linux/macOS; Visual Studio C++ tools on Windows).
+Local builds and CI use the SDK policy in [`global.json`](global.json).
 Build on the deployment OS and architecture. No CUDA/BLAS installation is
 needed; Vec1 uses CPU SIMD on supported hardware.
 

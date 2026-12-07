@@ -21,9 +21,10 @@ clients -> summary request -> versioned SQLite cache -> Responses API only on mi
   to the client. The client starts the same binary with private stdio and, on
   Unix, a [separate session](https://man7.org/linux/man-pages/man2/setsid.2.html).
   The daemon does not depend on the requesting terminal, a host service
-  manager, or the lifetime of an MCP adapter. On Windows, clear inheritance
-  on the caller's stdio handles explicitly: [.NET 10 enables handle
-  inheritance even when it redirects all three child streams](https://github.com/dotnet/runtime/blob/v10.0.0/src/libraries/System.Diagnostics.Process/src/System/Diagnostics/Process.Windows.cs#L536-L546).
+  manager, or the lifetime of an MCP adapter. On Windows, an empty
+  [`InheritedHandles`](https://github.com/dotnet/runtime/blob/v11.0.0/src/libraries/System.Diagnostics.Process/src/System/Diagnostics/ProcessStartInfo.cs#L249-L292)
+  list limits the child to its redirected stdio and leaves the caller's pipe
+  flags unchanged. Unix keeps the default inheritance behavior.
 - A background daemon retires after 900 seconds between requests by default.
   In-flight requests keep it alive; watcher and reconciliation activity do
   not. Retirement closes the listener, drains accepted clients, and then
