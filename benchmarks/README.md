@@ -20,6 +20,15 @@ For public held-out vectors at larger scale, use
 [real-vector dynamic-search protocol](../docs/performance-dynamic.md) covers
 speed/recall trade-offs, cold graph construction, warm policy selection,
 actual daemon phases and concurrent file edits.
+[`dynamic_compare.py`](dynamic_compare.py) matches separate runs to an
+exact denominator and compares p50, p95 and throughput for both phases.
+Use `--publication-interval-ms 20` to sample edited SQLite hashes outside
+the request path, and `--post-drain-recall-queries 16` to check a settled
+snapshot. A separate `--ranked-edits --with-text` control captures file
+versions in returned hits.
+For a full public corpus with valid training rows,
+[`dynamic_mixed_recall.py`](dynamic_mixed_recall.py) computes live recall
+bounds against exact Top 10 using mixed rank IDs and publication bounds.
 
 ## Before/after
 

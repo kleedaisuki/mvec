@@ -46,15 +46,15 @@ internal sealed partial class Journey
             now += Stopwatch.Frequency / 20;
             // Deliberately replay a tiny warmup ring during the first part of the trace.
             BinaryPrimitives.WriteInt64LittleEndian(vector, n < 160 ? n % 4 : n);
-            planner.Observe(SearchPlan.Exact, 10, true, exactCost, 0, exact, shape);
+            planner.Observe(SearchPlan.Exact, 10, true, exactCost, 0, exact);
             if (planner.TryAudit(10, true, vector, SearchPlan.Exact, shape, epoch) is { } sample)
             {
                 lastTrial = sample;
                 var elapsed = exactCost / 20 + exactCost * sample.Plan.Effort / 10000;
-                planner.Complete(sample, shape, epoch, exactCost, elapsed, 10, 10,
+                planner.Complete(sample, epoch, exactCost, elapsed, 10, 10,
                     sample.Plan.Effort >= 2048 || n < 160 ? 10 : 5, fallback: false, elapsed);
             }
-            promoted = planner.Choose(10, true, shape, epoch);
+            promoted = planner.Choose(10, true, epoch);
             if (n < 160)
                 Check(promoted.Algorithm == SearchAlgorithm.Exact, "repeated query vectors cannot qualify an approximation");
             else if (promoted.Algorithm == SearchAlgorithm.Hnsw)
@@ -62,14 +62,17 @@ internal sealed partial class Journey
         }
         Check(promoted.Algorithm == SearchAlgorithm.Hnsw && promoted.Effort >= 2048,
             "an expensive exact path admits wider HNSW trials and promotes only with distinct validation evidence");
+        planner.Observe(promoted, 10, true, exactCost, exactCost, exact, RankFallback.Unavailable);
+        Check(planner.Choose(10, true, epoch) == promoted,
+            "a temporarily unavailable graph leaves the learned ranking intact for the next snapshot");
         for (var i = 0; i < 7; i++)
-            planner.Observe(promoted, 10, true, exactCost, exactCost, approximate, shape);
-        Check(planner.Choose(10, true, shape, epoch).Algorithm == SearchAlgorithm.Exact,
+            planner.Observe(promoted, 10, true, exactCost, exactCost, approximate);
+        Check(planner.Choose(10, true, epoch).Algorithm == SearchAlgorithm.Exact,
             "foreground queue and service regression revoke a serial canary winner");
         now += 121L * Stopwatch.Frequency;
-        planner.Complete(lastTrial with { Query = ulong.MaxValue }, shape, epoch, exactCost, exactCost / 20,
+        planner.Complete(lastTrial with { Query = ulong.MaxValue }, epoch, exactCost, exactCost / 20,
             10, 10, 10, fallback: false, exactCost / 20);
-        Check(planner.Choose(10, true, shape, epoch).Algorithm == SearchAlgorithm.Exact,
+        Check(planner.Choose(10, true, epoch).Algorithm == SearchAlgorithm.Exact,
             "one completed comparison does not promote an expired independent cohort");
 
         planner = new AdaptiveQueryPlanner(() => now);
@@ -77,15 +80,15 @@ internal sealed partial class Journey
         {
             now += Stopwatch.Frequency / 20;
             BinaryPrimitives.WriteInt64LittleEndian(vector, n);
-            planner.Observe(SearchPlan.Exact, 10, true, exactCost, 0, exact, shape);
+            planner.Observe(SearchPlan.Exact, 10, true, exactCost, 0, exact);
             if (planner.TryAudit(10, true, vector, SearchPlan.Exact, shape, epoch) is { } sample)
             {
                 var elapsed = exactCost / 10 + exactCost * sample.Plan.Effort / 4_500;
-                planner.Complete(sample, shape, epoch, exactCost, elapsed, 10, 10,
+                planner.Complete(sample, epoch, exactCost, elapsed, 10, 10,
                     sample.Plan.Effort >= 1024 ? 10 : 9, fallback: false, elapsed);
             }
         }
-        var winner = planner.Choose(10, true, shape, epoch);
+        var winner = planner.Choose(10, true, epoch);
         Check(winner.Algorithm == SearchAlgorithm.Hnsw && winner.Effort < 1024,
             "a large measured speedup can justify approximate results over a slower perfect search");
 
@@ -94,14 +97,52 @@ internal sealed partial class Journey
         {
             now += Stopwatch.Frequency / 20;
             BinaryPrimitives.WriteInt64LittleEndian(vector, n);
-            planner.Observe(SearchPlan.Exact, 10, true, exactCost, 0, exact, shape);
+            planner.Observe(SearchPlan.Exact, 10, true, exactCost, 0, exact);
             if (planner.TryAudit(10, true, vector, SearchPlan.Exact, shape, epoch) is not { } sample)
                 continue;
             Check(sample.Plan.Effort <= 576, "a measured expensive graph rejects wider points before running them");
             var elapsed = 2 * exactCost / 5 + exactCost * sample.Plan.Effort / 600;
-            planner.Complete(sample, shape, epoch, exactCost, elapsed, 10, 10, 9, fallback: false, elapsed);
+            planner.Complete(sample, epoch, exactCost, elapsed, 10, 10, 9, fallback: false, elapsed);
         }
-        Check(planner.Choose(10, true, shape, epoch).Algorithm == SearchAlgorithm.Exact,
+        Check(planner.Choose(10, true, epoch).Algorithm == SearchAlgorithm.Exact,
             "exact remains chosen when no measured graph point provides sufficient quality and speed");
+        Check(planner.CanPrepareAlternativeLayout(10, true, epoch, graphReady: true, graphPreparing: false,
+                buckets: 128, preparation: exactCost, writeSilence: exactCost * 100),
+            "a measured uncompetitive graph and sustained scan work can pay for an alternative physical layout");
+
+        planner = new AdaptiveQueryPlanner(() => now);
+        for (var n = 0; n < 128; n++)
+        {
+            now += exactCost;
+            planner.Observe(SearchPlan.Exact, 10, true, exactCost, 0, exact);
+        }
+        Check(!planner.CanPrepareAlternativeLayout(10, true, epoch, graphReady: false, graphPreparing: true,
+                buckets: 128, preparation: exactCost, writeSilence: long.MaxValue)
+            && !planner.CanPrepareAlternativeLayout(10, true, epoch, graphReady: true, graphPreparing: false,
+                buckets: 128, preparation: exactCost, writeSilence: long.MaxValue),
+            "a real build in progress or an unsampled ready graph gets priority despite sustained exact demand");
+        Check(!planner.CanPrepareAlternativeLayout(10, true, epoch, graphReady: false, graphPreparing: false,
+                buckets: 128, preparation: exactCost, writeSilence: exactCost)
+            && planner.CanPrepareAlternativeLayout(10, true, epoch, graphReady: false, graphPreparing: false,
+                buckets: 128, preparation: exactCost, writeSilence: long.MaxValue),
+            "observed writer quiet and measured scan work admit IVF when the graph route is unavailable");
+
+        var served = new SearchPlan(SearchAlgorithm.Hnsw, Effort: 72);
+        Check(planner.TryAudit(10, true, vector, served, shape, epoch) is null,
+            "exact startup work pays for cheap probes, while extra reference scans use a serving budget");
+        for (var n = 0; n < 80; n++)
+        {
+            now += exactCost;
+            planner.Observe(served, 10, true, exactCost / 4, 0, approximate);
+        }
+        Check(planner.TryAudit(10, true, vector, served, shape, epoch, exactCost / 4, exactCost) is null,
+            "a queued foreground protects capacity from optional new exact scans");
+        now += exactCost;
+        Check(planner.TryAudit(10, true, vector, served, shape, epoch,
+            exactCost / 4, 0, writeSilence: exactCost / 4) is null,
+            "recent committed writes defer a competing exact reference scan");
+        now += exactCost;
+        Check(planner.TryAudit(10, true, vector, served, shape, epoch, exactCost / 4, 0) is { ExtraScan: true },
+            "an active incumbent eventually earns measurement of a fresh reference scan");
     }
 }

@@ -1,15 +1,17 @@
 # Adaptive storage: publication delay and reader residency
 
-Storage policy does not select the search algorithm. These probes all request
-exact search. `fresh` uses the filesystem refresh barrier, `snapshot` reads
-the latest commit after startup, and `auto` chooses between those two using
-observed arrival cadence, predicted refresh time and the age of currently
-unpublished events. The age crosses both queued work and the pass in flight.
+Storage policy does not select the search algorithm. The storage-isolation
+probes request exact search. `fresh` uses the filesystem refresh barrier,
+`snapshot` reads the latest commit after startup, and `auto` gives plausible
+fresh reads a short deadline based on arrival cadence, estimated refresh
+cost and unpublished age. After the deadline, or when publication looks too
+slow to attempt, it opens the latest committed view and the same refresh
+continues. The age crosses both queued work and the pass in flight.
 If an edit supersedes an embedding before publication, the retry carries the
 original dirty timestamp: new saves are not evidence that an old edit was
 published. Even a fresh pass may return the previous version while a writer
-repeatedly invalidates in-flight input; the bound controls the choice to
-bypass the barrier, not a filesystem-visibility guarantee.
+repeatedly invalidates in-flight input; the deadline bounds the request's
+intended wait, not the age of the filesystem's newest version.
 
 The read-side tier uses useful local ranking duty and queue pressure, then
 compares ordinary pager reads with mapped reads in short trial blocks. Reported
@@ -78,6 +80,47 @@ retention of dirty age and freshness policy, rather than a steady-state
 write-throughput guarantee. `--novel-every 1` replaces repeated prompts with
 distinct ones when ranking cost should remain visible.
 
+### Bounded freshness attempts
+
+After the initial reconciliation, automatic freshness has an arrival-based
+3–18 ms wait cap. A predicted quick refresh gets a short attempt; an overdue
+refresh can get a sparse attempt. When the allowance expires, the request
+proceeds on a [committed SQLite WAL view](https://www.sqlite.org/isolation.html)
+and the same writer pass continues. The cap applies to freshness waiting,
+not ranking, provider work, or an end-to-end response deadline.
+
+A paired managed Release replay used the MSYNC checkpoint below and three
+pinned Forge vCPUs. Both executables came from `c09f791` with identical native
+Vec1 and the same exact ranking; the candidate added the bounded storage
+controller. Both requested storage auto with eight MCP agents, four writers,
+300 ms document response delay, and 180 ms between each writer's bursts.
+Executable order reversed for the second run.
+
+| Storage auto | p50 latency | p95 latency | Queries/s | Probes missing an already saved version | p95 age of first missing save |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Previous controller | 337–693 ms | 850–1,223 ms | 12.0–21.5 | 50.0–68.0% | 2.92–3.33 s |
+| Bounded attempt | 18.0–19.5 ms | 50.7–60.7 ms | 232–268 | 96.6–97.1% | 3.65–3.77 s |
+
+Paired p50 and p95 ratios were 17.3–38.5× and 14.0–24.1×; throughput
+increased 10.8–22.4×. The daemon traces put refresh-wait p95 at 703–807 ms
+before and 7.8–9.2 ms with the deadline. The larger end-to-end tail includes
+IPC and MCP response work. Each run issued 270 saves and routed 44–45
+document inputs through the local provider. Initial and drained exact
+digests matched across both policies. The newest committed view was often
+older with the deadline; the table records that trade-off separately.
+
+At a 650 ms save interval in the same paired control, the bounded policy
+improved p95 from 551–708 ms to 160–168 ms (3.4–4.2×), and throughput from
+36.5–71.0 to 134–136 queries/s (1.9–3.7× paired). Missing-save probes rose
+from 66.7–76.3% to 82.6–85.7%; p95 age of the first missing save rose from
+0.54–0.71 s to 0.97–0.98 s. Each run issued 78 saves with 24–26 provider
+inputs, and initial/drained exact digests matched again. These exact-only
+results isolate freshness policy; they do not estimate approximate search
+speedup or demonstrate a fixed gain across different write rates.
+
+The following comparisons measured the earlier storage controller against
+the previously installed fixed fresh/snapshot paths.
+
 ### Publication keeps pace
 
 The MSYNC archive at `381aab66426dff4629b7fbc5c717d1cce442d5b7`
@@ -143,3 +186,94 @@ The distinct-prompt median rose 2–7% and whole-replay throughput fell about
 1%. These builds include other in-turn changes, so the end-to-end result
 characterizes the two builds rather than attributing the difference to
 the admission path alone.
+
+## Composition check: smaller real-vector index
+
+The published candidate at `c09f791` replayed the first 12,000 NYTimes-256
+training rows (11,996 live vectors after the input validity check), 192 held-out
+queries, and four concurrent clients on Forge CPUs 12–15. All cases received
+the same 64-query warmup ring for at least 28 seconds. The write phase included
+60 atomic file replacements at 10 ms intervals and 10 ms of added local
+document-provider latency. Dual auto built the graph; auto with fixed snapshot
+reopened it. This is a single same-binary replay; the controllers can settle
+on different measured plans even against a shared topology.
+
+| Configured algorithm / storage | Query-only p50 / p95 | Mean file Recall@10 vs exact | Mixed p50 / p95 | Mixed queries/s |
+| --- | ---: | ---: | ---: | ---: |
+| Exact / fresh | 15.92 / 28.23 ms | 100% | 22.37 / 51.32 ms | 161.78 |
+| Exact / auto | 10.75 / 21.99 ms | 100% | 14.69 / 27.64 ms | 257.16 |
+| Auto / snapshot | 7.44 / 13.47 ms | 96.30% | 15.96 / 36.96 ms | 236.78 |
+| Auto / auto | 10.45 / 18.40 ms | 98.59% | 15.82 / 31.75 ms | 241.61 |
+
+Dual auto served 135 HNSW and 57 exact replies in the read-only window, and
+69 HNSW and 123 exact replies in the mixed window. All cases verified the
+60 updated hashes after the final fresh drain. The query-only recall uses the
+same-version exact result; final drain verification measures eventual
+publication separately from visibility in individual concurrent replies.
+Exact plus storage auto had the best mixed throughput and p95 in this replay.
+
+Reproduce with [`dynamic_search.py`](../benchmarks/dynamic_search.py), four
+cases as listed above, `--size 12000 --warmup 64 --warmup-seconds 28
+--queries 192 --concurrency 4 --edits 60 --edit-interval-ms 10
+--document-delay-ms 10 --telemetry`; use one saved topology across the two
+graph-capable cases and `--reference exact-fresh`.
+
+A later native replay using the binary-projection/overlay implementation
+compared dual auto to the shipped exact/fresh baseline on those same 11,996
+vectors and 60 edits (four clients pinned to Forge CPUs 6–9, 28 seconds of
+warmup). Query-only p50/p95 were 8.17/14.09 ms versus 16.28/32.11 ms, and
+throughput was 448.84 versus 209.02 queries/s. During writes the respective
+medians/tails were 15.10/24.08 versus 25.03/51.00 ms, and throughput was
+260.08 versus 155.14 queries/s. The tuned application chose HNSW on all
+query-only replies (97.76% mean file recall), and mostly exact under mixed
+traffic (165 of 192); the large-corpus multiplier therefore does not
+describe this smaller workload.
+
+## Small-file regression check: 104 paths
+
+The published `c09f791` and final deferred-work binaries ran on Forge CPUs
+0–5 with 1,143 valid NYTimes-256 vectors grouped into 104 fixture paths.
+Each arm started a new daemon from the same flat SQLite checkpoint, so
+automatic graph admission was part of the observed behavior. The workload
+used 384 distinct held-out queries, four clients, a 64-input warmup ring
+for at least eight seconds, and 12 atomic edits at 10 ms intervals with
+a 10 ms loopback document-provider delay. A 20 ms publication observer
+ran separately. The dual-auto order was before, after, after, before,
+with exact/fresh controls before and after the full sequence.
+
+| Actual dual-auto pair | Read-only p50 / p95 | Read-only queries/s | Mixed p50 / p95 | Mixed queries/s |
+| --- | ---: | ---: | ---: | ---: |
+| Before → after | 6.50 / 12.25 → 5.04 / 8.98 ms | 548.64 → 719.41 | 8.20 / 17.10 → 7.02 / 13.99 ms | 501.63 → 605.18 |
+| After → before, expressed before → after | 4.70 / 8.71 → 4.80 / 8.84 ms | 736.93 → 746.40 | 8.25 / 15.97 → 7.60 / 15.21 ms | 511.88 → 560.74 |
+
+The two read-only pairs show different latency directions; both favor the
+new binary in read throughput, and both favor it in mixed latency and
+throughput. Before selected HNSW on 181 and 377 read-only replies; after
+selected HNSW on 328 and 353. Mean file Recall@10 was 99.90–100%, p05 was
+100% in every arm, and the number of ordered lists matching explicit exact
+was 381–384 of 384. Both builds used mostly exact during edits and verified
+all 12 file hashes after draining. First query after listening fell
+15.00→10.92 ms and 10.84→9.25 ms; process launch through first reply
+varied in both directions (56.53→85.17 ms and 57.46→49.81 ms).
+
+The first exact/fresh bookends suggested a separate mixed-control cost,
+so a second, reverse-order repeat used just exact/fresh with a two-second
+warmup minimum. All 384 ordered lists matched across these controls:
+
+| Fixed exact/fresh pair, before → after | Read-only queries/s | Mixed p50 / p95 | Mixed queries/s |
+| --- | ---: | ---: | ---: |
+| After → before | 598.66 → 622.29 | 6.17 / 14.44 → 7.02 / 16.47 ms | 580.68 → 539.48 |
+| Before → after | 654.85 → 614.64 | 6.13 / 14.08 → 7.02 / 13.87 ms | 589.34 → 546.18 |
+
+Fixed exact/fresh read throughput varied around parity, while its mixed
+median rose about 14–15% and mixed throughput fell about 7% in both
+repeats. Mixed SQLite-phase medians moved 2.71→2.78 and 2.53→2.92 ms;
+both builds' median refresh waits were about 1 µs. This measures a
+small-fixture exact/fresh mixed cost separately from the dual-auto gain,
+without identifying a single causal phase.
+
+Reproduce with `dynamic_search.py --size 1144 --chunks-per-file 11
+--warmup 64 --queries 384 --concurrency 4 --edits 12 --edit-interval-ms 10
+--document-delay-ms 10 --publication-interval-ms 20
+--post-drain-recall-queries 16 --telemetry`, the case order and warmup
+minima above, and one shared flat fixture cache.

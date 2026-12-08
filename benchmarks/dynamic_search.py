@@ -26,10 +26,10 @@ from collections import Counter
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Lock, Thread
+from threading import Event, Lock, Thread
 from typing import cast
 
 import h5py  # type: ignore[import-untyped]
@@ -375,6 +375,28 @@ def distribution(values: list[float]) -> Json:
     }
 
 
+@dataclass(frozen=True)
+class OperatingPoint:
+    algorithm: str
+    hnsw_effort: int | None
+    storage_policy: str
+    storage_tier: int | None
+    reader_limit: int | None
+
+
+def int_field(data: Json, key: str) -> int | None:
+    value = data.get(key)
+    return value if isinstance(value, int) else None
+
+
+def trace_events(path: Path, ids: set[str]) -> Iterator[Json]:
+    for file in path.glob("*.jsonl"):
+        for line in file.read_bytes().splitlines():
+            event = parse(line)
+            if event["event"] == "daemon" and event.get("request_id") in ids:
+                yield event
+
+
 def read_traces(path: Path | None, ids: set[str]) -> Json:
     if path is None:
         return {}
@@ -382,24 +404,68 @@ def read_traces(path: Path | None, ids: set[str]) -> Json:
     chosen: Counter[str] = Counter()
     storage: Counter[str] = Counter()
     hnsw_efforts: Counter[int] = Counter()
-    for file in path.glob("*.jsonl"):
-        for line in file.read_bytes().splitlines():
-            event = parse(line)
-            if event["event"] != "daemon" or event.get("request_id") not in ids:
-                continue
-            algorithm = str(event.get("search_algorithm", "not_reported"))
-            chosen[algorithm] += 1
-            storage[str(event.get("storage_policy", "not_reported")) + "/" + str(event.get("storage_tier", "-"))] += 1
-            counts = object_from(event.get("counts", {}))
-            if algorithm == "hnsw" and isinstance(effort := counts.get("hnsw_ef"), int):
-                hnsw_efforts[effort] += 1
-            for key, value in object_from(event.get("phases_us", {})).items():
-                phases.setdefault(key, []).append(float(cast(int, value)) / 1000)
+    reader_limits: Counter[int] = Counter()
+    readers_active: Counter[int] = Counter()
+    mmap_bytes: Counter[int] = Counter()
+    points: dict[OperatingPoint, list[float]] = {}
+    diagnostics: dict[str, list[float]] = {}
+    for event in trace_events(path, ids):
+        algorithm = str(event.get("search_algorithm", "not_reported"))
+        policy = str(event.get("storage_policy", "not_reported"))
+        tier = int_field(event, "storage_tier")
+        counts = object_from(event.get("counts", {}))
+        effort = int_field(counts, "hnsw_ef") if algorithm == "hnsw" else None
+        limit = int_field(counts, "storage_reader_limit")
+        chosen[algorithm] += 1
+        storage[f"{policy}/{tier if tier is not None else '-'}"] += 1
+        if effort is not None:
+            hnsw_efforts[effort] += 1
+        if limit is not None:
+            reader_limits[limit] += 1
+        if (active := int_field(counts, "storage_readers_active")) is not None:
+            readers_active[active] += 1
+        if (mapped := int_field(counts, "storage_mmap_bytes")) is not None:
+            mmap_bytes[mapped] += 1
+        for key in (
+            "hnsw_overlay_ids",
+            "hnsw_overlay_uncovered",
+            "hnsw_unavailable",
+            "hnsw_fallback_exact",
+            "storage_refresh_budget_us",
+            "storage_fresh_attempt",
+            "storage_fresh_deadline_expired",
+            "storage_pending_age_at_snapshot_us",
+        ):
+            if (diagnostic := int_field(counts, key)) is not None:
+                diagnostics.setdefault(key, []).append(diagnostic)
+        point = OperatingPoint(algorithm, effort, policy, tier, limit)
+        points.setdefault(point, []).append(float(cast(int, event["duration_us"])) / 1000)
+        for key, value in object_from(event.get("phases_us", {})).items():
+            phases.setdefault(key, []).append(float(cast(int, value)) / 1000)
     return {
         "phases_ms": {key: distribution(values) for key, values in sorted(phases.items())},
         "reported_algorithms": dict(chosen),
         "reported_hnsw_efforts": dict(hnsw_efforts),
         "reported_storage_tiers": dict(storage),
+        "reported_reader_limits": dict(reader_limits),
+        "reported_readers_active": dict(readers_active),
+        "reported_mmap_bytes": dict(mmap_bytes),
+        "reported_diagnostics": {
+            key: {"requests": len(values), "sum": sum(values), **distribution(values)}
+            for key, values in diagnostics.items()
+        },
+        "reported_operating_points": [
+            {
+                "algorithm": point.algorithm,
+                "hnsw_effort": point.hnsw_effort,
+                "storage_policy": point.storage_policy,
+                "storage_tier": point.storage_tier,
+                "reader_limit": point.reader_limit,
+                "requests": len(values),
+                "daemon_latency_ms": distribution(values),
+            }
+            for point, values in sorted(points.items(), key=lambda entry: -len(entry[1]))
+        ],
     }
 
 
@@ -420,6 +486,9 @@ class Response:
     results: int
     mode: str
     file_ids: list[int]
+    started_ns: int
+    released_ns: int
+    file_revisions: dict[int, int]
 
 
 def sample(
@@ -445,10 +514,22 @@ def sample(
         request["consistency"] = consistency
     started = time.perf_counter_ns()
     body = exchange(project, request)
-    elapsed = (time.perf_counter_ns() - started) / 1e6
-    file_ids = [index_from_path(str(hit["path"])) for hit in hits(body)]
+    released = time.perf_counter_ns()
+    elapsed = (released - started) / 1e6
+    ranked = hits(body)
+    file_ids = [index_from_path(str(hit["path"])) for hit in ranked]
     rows = set(file_ids)
-    return Response(elapsed, len(rows & labels) / len(labels), len(rows), str(body["mode"]), file_ids)
+    revisions: dict[int, int] = {}
+    if with_text:
+        for row, hit in zip(file_ids, ranked, strict=True):
+            chunk = hit.get("chunk")
+            if isinstance(chunk, str):
+                words = chunk.split()
+                if len(words) >= 4 and words[0] == "vector" and words[2] == "revision" and words[3].isdigit():
+                    revisions[row] = int(words[3])
+    return Response(
+        elapsed, len(rows & labels) / len(labels), len(rows), str(body["mode"]), file_ids, started, released, revisions
+    )
 
 
 def trace_id(phase: int, index: int) -> str:
@@ -463,6 +544,17 @@ def copy_graph(source: Path, destination: Path) -> bool:
     shutil.copyfile(graph, destination / graph.name)
     shutil.copyfile(stamp, destination / stamp.name)
     return True
+
+
+def wait_status(project: Path, process: subprocess.Popen[bytes]) -> Json:
+    deadline = time.monotonic() + 10
+    while True:
+        try:
+            return exchange(project, {"method": "status"})
+        except (ConnectionRefusedError, FileNotFoundError):
+            if process.poll() is not None or time.monotonic() >= deadline:
+                raise
+            time.sleep(0.005)
 
 
 def run_case(
@@ -491,7 +583,7 @@ def run_case(
     launch = time.perf_counter_ns()
     cold: Response
     with daemon(case, project, traces, output / f"{case.name}.log") as process:
-        status = exchange(project, {"method": "status"})
+        status = wait_status(project, process)
         require(status["vectors"] == corpus.size, "Daemon unexpectedly reset the fixed checkpoint")
         ready_ms = (time.perf_counter_ns() - launch) / 1e6
         cold = sample(project, 0, trace_id(0, 0), corpus.labels[0], args.top_k, args.with_text)
@@ -545,6 +637,8 @@ def run_case(
                     break
                 time.sleep(0.025)
         mixed = mixed_replay(project, process, corpus, args) if args.edits else {}
+        if mixed:
+            mixed.update(read_traces(traces, {trace_id(3, index) for index in range(offset, offset + args.queries)}))
     return {
         "binary": str(case.binary),
         "configured_algorithm": case.algorithm,
@@ -573,37 +667,172 @@ def run_case(
     }, [r.file_ids for r in responses]
 
 
-def mixed_replay(project: Path, process: subprocess.Popen[bytes], corpus: Corpus, args: argparse.Namespace) -> Json:
-    plan = np.random.default_rng(args.seed + 8).choice(corpus.file_count, size=args.edits, replace=False)
-    touched = list(map(int, plan))
-    write_elapsed: list[float] = []
-    read_finished: list[float] = []
+@dataclass(frozen=True)
+class FileWrite:
+    path: str
+    rename_started_ns: int
+    rename_finished_ns: int
+    elapsed_ms: float
 
-    def edit() -> None:
-        interval = args.edit_interval_ms / 1000
-        started = time.monotonic()
-        for index, row in enumerate(touched):
-            time.sleep(max(0, started + index * interval - time.monotonic()))
-            t = time.perf_counter_ns()
-            path = project / pathname(row)
-            pending = path.with_suffix(".pending")
-            pending.write_bytes(corpus.file_content(row, 1).encode())
-            pending.replace(path)
-            write_elapsed.append((time.perf_counter_ns() - t) / 1e6)
 
-    offset = args.warmup + 1
-    seconds = time.monotonic()
-    with ThreadPoolExecutor(max_workers=args.concurrency + 1) as pool:
-        writer = pool.submit(edit)
+def current_hashes(db: sqlite3.Connection, paths: tuple[str, ...]) -> dict[str, str]:
+    # One indexed lookup statement observes one SQLite snapshot, even during batch commits.
+    return dict(
+        db.execute(
+            "SELECT files.path, files.hash FROM json_each(?) AS watched CROSS JOIN files ON files.path=watched.value",
+            (json.dumps(paths),),
+        )
+    )
 
-        def one(index: int) -> Response:
-            response = sample(project, index, trace_id(3, index), corpus.labels[index], args.top_k, args.with_text)
-            read_finished.append(time.monotonic() - seconds)
-            return response
 
-        responses = list(pool.map(one, range(offset, offset + args.queries)))
-        reader_seconds = time.monotonic() - seconds
-        writer.result()
+@dataclass
+class PublicationObserver:
+    expected: dict[str, str]
+    interval_ms: float
+    first_present: dict[str, int] = field(default_factory=dict)
+    last_absent: dict[str, int] = field(default_factory=dict)
+    sample_ms: list[float] = field(default_factory=list)
+    busy_samples: int = 0
+
+    def run(self, database_uri: str, stopped: Event) -> None:
+        paths = tuple(self.expected)
+        with closing(sqlite3.connect(database_uri, uri=True, timeout=0.05)) as db:
+            while True:
+                stopping = stopped.is_set()
+                started = time.perf_counter_ns()
+                try:
+                    found = current_hashes(db, paths)
+                except sqlite3.OperationalError as exc:
+                    if getattr(exc, "sqlite_errorcode", 0) & 255 not in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
+                        raise
+                    self.busy_samples += 1
+                else:
+                    finished = time.perf_counter_ns()
+                    self.sample_ms.append((finished - started) / 1e6)
+                    for path, digest in self.expected.items():
+                        if found.get(path) == digest:
+                            self.first_present.setdefault(path, finished)
+                        elif path not in self.first_present:
+                            self.last_absent[path] = started
+                if stopping or len(self.first_present) == len(self.expected):
+                    return
+                stopped.wait(self.interval_ms / 1000)
+
+    def pending_bounds(self, time_ns: int, writes: list[FileWrite]) -> tuple[int, int]:
+        # A committed hash observed at snapshot time is known by the end of that sample;
+        # a missing hash is known to have been missing at least until the sample started.
+        lower = sum(w.rename_finished_ns <= time_ns <= self.last_absent.get(w.path, -1) for w in writes)
+        upper = sum(w.rename_started_ns <= time_ns < self.first_present.get(w.path, math.inf) for w in writes)
+        return lower, upper
+
+    def report(self, epoch_ns: int, offset: int, writes: list[FileWrite], responses: list[Response]) -> Json:
+        def relative(value: int) -> float:
+            return (value - epoch_ns) / 1e6
+
+        commands = []
+        at_start: list[float] = []
+        at_reply: list[float] = []
+        reply_max: list[float] = []
+        watched = {index_from_path(w.path): w for w in writes}
+        returned_versions: Counter[int] = Counter()
+        returned_older_after_known_commit = 0
+        for index, response in enumerate(responses, offset):
+            start_low, start_high = self.pending_bounds(response.started_ns, writes)
+            reply_low, reply_high = self.pending_bounds(response.released_ns, writes)
+            seen = []
+            for file, version in response.file_revisions.items():
+                if (write := watched.get(file)) is None or write.rename_finished_ns > response.released_ns:
+                    continue
+                known = self.first_present.get(write.path, math.inf) <= response.started_ns
+                returned_versions[version] += 1
+                returned_older_after_known_commit += known and version == 0
+                seen.append({"path": write.path, "revision": version, "committed_before_query": known})
+            commands.append(
+                {
+                    "request_id": trace_id(3, index),
+                    "started_ms": relative(response.started_ns),
+                    "reply_ms": relative(response.released_ns),
+                    "pending_at_start_bounds": [start_low, start_high],
+                    "pending_at_reply_bounds": [reply_low, reply_high],
+                    "returned_edited_versions": seen,
+                }
+            )
+            at_start.append(start_low)
+            at_reply.append(reply_low)
+            reply_max.append(reply_high)
+        lower_lags, upper_lags = [], []
+        markers = []
+        for write in writes:
+            absent = max(write.rename_started_ns, self.last_absent.get(write.path, -1))
+            present = self.first_present.get(write.path)
+            markers.append(
+                {
+                    "path": write.path,
+                    "rename_started_ms": relative(write.rename_started_ns),
+                    "rename_finished_ms": relative(write.rename_finished_ns),
+                    "committed_after_ms": relative(absent),
+                    "committed_by_ms": relative(present) if present is not None else None,
+                }
+            )
+            if present is not None:
+                lower_lags.append(max(0, absent - write.rename_finished_ns) / 1e6)
+                upper_lags.append(max(0, present - write.rename_started_ns) / 1e6)
+        return {
+            "interval_ms": self.interval_ms,
+            "sample_latency_ms": distribution(self.sample_ms),
+            "samples": len(self.sample_ms),
+            "busy_samples": self.busy_samples,
+            "observed_commits": len(self.first_present),
+            "rename_to_commit_lower_ms": distribution(lower_lags),
+            "rename_to_commit_upper_ms": distribution(upper_lags),
+            "searches_with_definitely_pending_at_start": sum(value > 0 for value in at_start),
+            "searches_with_definitely_pending_at_reply": sum(value > 0 for value in at_reply),
+            "searches_with_possibly_pending_at_reply": sum(value > 0 for value in reply_max),
+            "returned_edited_versions": dict(returned_versions),
+            "older_edited_hits_after_known_commit": returned_older_after_known_commit,
+            "edit_windows": markers,
+            "request_windows": commands,
+        }
+
+
+@contextmanager
+def watch_publication(
+    database_uri: str, expected: dict[str, str], interval_ms: float
+) -> Iterator[PublicationObserver | None]:
+    if not interval_ms:
+        yield None
+        return
+    observer = PublicationObserver(expected, interval_ms)
+    stopped = Event()
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        job = pool.submit(observer.run, database_uri, stopped)
+        try:
+            yield observer
+        finally:
+            stopped.set()
+            job.result()
+
+
+def write_files(project: Path, corpus: Corpus, touched: list[int], interval_ms: float) -> list[FileWrite]:
+    writes = []
+    start = time.monotonic()
+    for index, row in enumerate(touched):
+        time.sleep(max(0, start + index * interval_ms / 1000 - time.monotonic()))
+        started = time.perf_counter_ns()
+        name = pathname(row)
+        path = project / name
+        pending = path.with_suffix(".pending")
+        pending.write_bytes(corpus.file_content(row, 1).encode())
+        rename_started = time.perf_counter_ns()
+        pending.replace(path)
+        finished = time.perf_counter_ns()
+        writes.append(FileWrite(name, rename_started, finished, (finished - started) / 1e6))
+    return writes
+
+
+def drain_edits(
+    project: Path, corpus: Corpus, args: argparse.Namespace, database_uri: str, expected: dict[str, str]
+) -> Json:
 
     started = time.perf_counter_ns()
     # Strong verification after the mixed run: a fresh read waits until the replacement
@@ -611,16 +840,10 @@ def mixed_replay(project: Path, process: subprocess.Popen[bytes], corpus: Corpus
     fresh = sample(
         project, 0, trace_id(4, 0), corpus.labels[0], args.top_k, args.with_text, mode="exact", consistency="fresh"
     )
-    expected = [(pathname(row), sha(corpus.file_content(row, 1))) for row in touched]
     until = time.monotonic() + 10
-    with closing(sqlite3.connect((project / ".mvec/index.db").as_uri() + "?mode=ro", uri=True)) as db:
+    with closing(sqlite3.connect(database_uri, uri=True)) as db:
         retry = 0
-        while True:
-            published = [db.execute("SELECT hash FROM files WHERE path=?", (path,)).fetchone() for path, _ in expected]
-            if all(
-                found is not None and found[0] == value for found, (_, value) in zip(published, expected, strict=True)
-            ):
-                break
+        while current_hashes(db, tuple(expected)) != expected:
             require(time.monotonic() < until, "fresh did not publish every scheduled modification")
             time.sleep(0.01)
             retry += 1
@@ -634,19 +857,88 @@ def mixed_replay(project: Path, process: subprocess.Popen[bytes], corpus: Corpus
                 mode="exact",
                 consistency="fresh",
             )
+    return {"final_fresh_ms": fresh.elapsed_ms, "verified_drain_ms": (time.perf_counter_ns() - started) / 1e6}
+
+
+def post_drain_recall(project: Path, corpus: Corpus, args: argparse.Namespace) -> Json:
+    count = args.post_drain_recall_queries
+    if not count:
+        return {}
+    offset = args.warmup + 1
+    indices = sorted(map(int, np.random.default_rng(args.seed + 9).choice(args.queries, size=count, replace=False)))
+
+    def query(index: int, exact: bool) -> Response:
+        return sample(
+            project,
+            offset + index,
+            trace_id(6 if exact else 5, offset + index),
+            corpus.labels[offset + index],
+            args.top_k,
+            args.with_text,
+            mode="exact" if exact else None,
+            consistency="snapshot" if exact else None,
+        )
+
+    with ThreadPoolExecutor(max_workers=args.concurrency) as pool:
+        candidate = list(pool.map(lambda index: query(index, False), indices))
+        exact = list(pool.map(lambda index: query(index, True), indices))
+    recalls = [len(set(a.file_ids) & set(b.file_ids)) / len(b.file_ids) for a, b in zip(candidate, exact, strict=True)]
+    return {
+        "queries": count,
+        "mean_recall_vs_exact": statistics.mean(recalls),
+        "p05_recall_vs_exact": percentile(recalls, 0.05),
+        "observed_algorithms": dict(Counter(r.mode for r in candidate)),
+    }
+
+
+def edited_files(corpus: Corpus, args: argparse.Namespace) -> list[int]:
+    touched = list(
+        map(int, np.random.default_rng(args.seed + 8).choice(corpus.file_count, size=args.edits, replace=False))
+    )
+    if not args.ranked_edits:
+        return touched
+    offset = args.warmup + 1
+    occurrence = Counter(row for label in corpus.labels[offset : offset + args.queries] for row in label)
+    priority = sorted(occurrence, key=lambda row: (-occurrence[row], row))
+    return list(dict.fromkeys([*priority, *touched]))[: args.edits]
+
+
+def mixed_replay(project: Path, process: subprocess.Popen[bytes], corpus: Corpus, args: argparse.Namespace) -> Json:
+    touched = edited_files(corpus, args)
+    expected = {pathname(row): sha(corpus.file_content(row, 1)) for row in touched}
+    database_uri = (project / ".mvec/index.db").as_uri() + "?mode=ro"
+    offset = args.warmup + 1
+
+    def one(index: int) -> Response:
+        return sample(project, index, trace_id(3, index), corpus.labels[index], args.top_k, args.with_text)
+
+    with watch_publication(database_uri, expected, args.publication_interval_ms) as observer:
+        started_ns = time.perf_counter_ns()
+        with ThreadPoolExecutor(max_workers=args.concurrency + 1) as pool:
+            writer = pool.submit(write_files, project, corpus, touched, args.edit_interval_ms)
+            responses = list(pool.map(one, range(offset, offset + args.queries)))
+            reader_seconds = (time.perf_counter_ns() - started_ns) / 1e9
+            writes = writer.result()
+        drain = drain_edits(project, corpus, args, database_uri, expected)
+
+    publication = observer.report(started_ns, offset, writes, responses) if observer is not None else {}
+    resources = proc_stats(process.pid)
     return {
         "edits": args.edits,
         "edit_interval_ms": args.edit_interval_ms,
         "query_latency_ms": distribution([r.elapsed_ms for r in responses]),
         "responses_throughput": len(responses) / reader_seconds,
         "modes": dict(Counter(r.mode for r in responses)),
+        "ranked_file_ids": [r.file_ids for r in responses],
         "queries_finishing_within_write_schedule": sum(
-            t <= args.edit_interval_ms * (args.edits - 1) / 1000 for t in read_finished
+            r.released_ns - started_ns <= args.edit_interval_ms * (args.edits - 1) * 1e6 for r in responses
         ),
-        "file_write_ms": distribution(write_elapsed),
-        "final_fresh_ms": fresh.elapsed_ms,
-        "verified_drain_ms": (time.perf_counter_ns() - started) / 1e6,
-        "resources_bytes": proc_stats(process.pid),
+        "queries_finishing_before_last_rename": sum(r.released_ns <= writes[-1].rename_finished_ns for r in responses),
+        "file_write_ms": distribution([write.elapsed_ms for write in writes]),
+        **drain,
+        "resources_bytes": resources,
+        "publication_observer": publication,
+        "post_drain_recall": post_drain_recall(project, corpus, args),
     }
 
 
@@ -698,6 +990,15 @@ def arguments() -> argparse.Namespace:
     parser.add_argument("--edit-interval-ms", type=float, default=5)
     parser.add_argument("--document-delay-ms", type=float, default=0)
     parser.add_argument(
+        "--ranked-edits", action="store_true", help="Target frequently returned paths in a separate control"
+    )
+    parser.add_argument(
+        "--publication-interval-ms", type=float, default=0, help="Poll edited SQLite file hashes on a separate reader"
+    )
+    parser.add_argument(
+        "--post-drain-recall-queries", type=int, default=0, help="Compare a held-out query subset to exact after edits"
+    )
+    parser.add_argument(
         "--provider-port",
         type=int,
         default=0,
@@ -731,10 +1032,14 @@ def arguments() -> argparse.Namespace:
             args.edit_interval_ms,
             args.warmup_seconds,
             args.warmup_limit_seconds,
+            args.publication_interval_ms,
+            args.post_drain_recall_queries,
         )
         < 0
     ):
         parser.error("Workload sizes and delays must be nonnegative")
+    if not math.isfinite(args.publication_interval_ms) or args.post_drain_recall_queries > args.queries:
+        parser.error("Require a finite observer interval and a post-drain subset no larger than the query workload")
     if (args.warmup_seconds or args.warmup_until) and not args.warmup:
         parser.error("Time-based or mode-based stabilization needs nonempty --warmup")
     if not 0 <= args.readers <= 32:
@@ -910,10 +1215,7 @@ def main() -> None:
                 result, ranked = run_case(case, project, checkpoint, corpus, provider, args, out, graph_cache)
             finally:
                 if args.edits:
-                    reset = np.random.default_rng(args.seed + 8).choice(
-                        corpus.file_count, size=args.edits, replace=False
-                    )
-                    for row in map(int, reset):
+                    for row in edited_files(corpus, args):
                         file = project / pathname(row)
                         file.with_suffix(".pending").unlink(missing_ok=True)
                         file.write_bytes(corpus.file_content(row).encode())

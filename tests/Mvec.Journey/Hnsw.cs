@@ -1,4 +1,7 @@
+using System.Reflection;
+using System.Runtime.InteropServices;
 using System.Text.Json;
+using Mvec;
 
 internal sealed partial class Journey
 {
@@ -59,5 +62,58 @@ internal sealed partial class Journey
             }
             throw new InvalidOperationException("The graph did not catch up to the committed index.");
         }
+    }
+
+    private static async Task HnswOverlayAsync(string root)
+    {
+        Directory.CreateDirectory(root);
+        var project = new Project(root);
+        Directory.CreateDirectory(project.State);
+        var config = new Config { Embedding = { Dimensions = 4 } };
+        using var store = new Store(project, config);
+        var removed = Entry("removed");
+        var before = Entry("before");
+        var after = Entry("after");
+        var stable = Entry("stable");
+        var newest = Entry("newest");
+        var query = Vector(1, 0);
+        store.SaveEmbeddings([removed, before, stable, after, newest],
+            [query, Vector(0.9f, 0.1f), Vector(0, 1), Vector(0.4f, 0.6f), query]);
+        store.ReplaceFiles("overlay", [("removed.md", removed.Hash, [removed]), ("changed.md", before.Hash, [before]),
+            ("stable.md", stable.Hash, [stable])]);
+
+        SearchReply? warm = null;
+        for (var attempt = 0; attempt < 160; attempt++)
+        {
+            warm = await store.SearchAsync(query, 3, "hnsw", true, false, null, CancellationToken.None);
+            if (warm.Mode == "hnsw")
+                break;
+            await Task.Delay(20);
+        }
+        Check(warm?.Mode == "hnsw" && warm.Hits[0].Path == "removed.md", "the original graph is warmed");
+
+        // Hold only the journal monitor to delay the background applier. The
+        // same thread can commit and query, while SQLite and HNSW stay real.
+        const BindingFlags fields = BindingFlags.Instance | BindingFlags.NonPublic;
+        var graph = typeof(Store).GetField("hnsw", fields)!.GetValue(store)!;
+        var journal = (Lock)graph.GetType().GetField("pending", fields)!.GetValue(graph)!;
+        lock (journal)
+            CheckOverlay();
+
+        void CheckOverlay()
+        {
+            store.ReplaceFiles("overlay", [("removed.md", null, []), ("changed.md", after.Hash, [after])]);
+            store.ReplaceFiles("overlay", [("newest.md", newest.Hash, [newest])]);
+            var overlaid = store.SearchAsync(query, 3, "hnsw", true, false, null, CancellationToken.None)
+                .GetAwaiter().GetResult();
+            var exact = store.SearchAsync(query, 3, "exact", true, false, null, CancellationToken.None)
+                .GetAwaiter().GetResult();
+            Check(overlaid.Mode == "hnsw" && overlaid.Hits[0].Path == "newest.md"
+                && overlaid.Hits.Select(h => (h.Path, h.Chunk)).SequenceEqual(exact.Hits.Select(h => (h.Path, h.Chunk))),
+                "the graph overlay scores both pending commits and returns the current files and text in one WAL view");
+        }
+
+        static Chunk Entry(string text) => new(Hash.OfText(text), text, 0, text.Length, 1, 1);
+        static byte[] Vector(float x, float y) => MemoryMarshal.AsBytes<float>(new float[] { x, y, 0, 0 }).ToArray();
     }
 }

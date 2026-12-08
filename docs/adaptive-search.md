@@ -26,10 +26,14 @@ nearest-neighbor algorithm and either wait behavior.
 Within storage `auto`, a separate decision picks the wait behavior for each
 request. `fresh` waits for pending indexing; `snapshot` opens the latest
 committed view without joining an in-progress refresh. The first
-reconciliation is a barrier for both. When edits and interactive searches
-overlap, `auto` weighs predicted refresh wait against recent query arrival
-and applies a lag budget computed from those measurements. Mapping changes
-the cost of reading a view, while waiting changes which view is read.
+reconciliation is a barrier for all three policies. After startup, `auto`
+estimates active and queued refresh costs and gives a likely publication a
+short deadline based on recent query arrivals. It sparsely probes overdue
+work, and otherwise reads the newest committed SQLite view when the refresh
+looks slow or its deadline expires. The same refresh continues to publish;
+expiration limits the request's wait, rather than imposing a freshness
+guarantee on a stalled provider. Mapping changes the cost of reading a view,
+while waiting changes which view is read.
 
 Use the oldest observed unpublished work across active and queued refreshes,
 not the wall-clock age of the last commit: a quiet workspace can remain
@@ -49,6 +53,11 @@ skip the scan estimator; time waiting for remote embedding contributes to
 refresh estimates rather than pager cost. A residency-only transition keeps
 cached rankings valid for the same revision and plan.
 
+A read-width trial compares matching execution plans, including HNSW effort
+and IVF parameters. A plan transition restarts an unfinished width trial;
+a request that took a different ranking fallback contributes to overall
+load and queue observations rather than the width or mapping comparison.
+
 ## Algorithm policy: select a plan within the requested contract
 
 On either tier, `exact` uses a full-precision exact plan; on a committed IVF
@@ -63,10 +72,28 @@ shorter waits likewise have no bearing on the allowed result quality.
 HNSW is a derived in-process graph, not a second source of truth. A single
 background worker captures the live vectors from a committed SQLite view,
 ends the SQL read before graph construction, and applies ordered membership
-deltas collected from later commits. A ranker uses the graph only if its
-revision matches the ranking's database snapshot. It resolves graph
-candidate IDs to files and hit text inside that same SQLite transaction.
-Exact search serves requests while HNSW is cold or catching up.
+deltas in short exclusive graph leases. The writer stages each immutable
+delta before committing the new revision alongside the SQLite rows. A ranker
+pins the graph before opening its WAL view. It copies graph candidates and
+the applicable immutable delta under the graph lease, then releases the
+lease before scoring or projecting them. If the graph is behind the reader,
+the ranker masks affected graph IDs, computes cosine distances for just
+their live vectors in memory, and merges both score streams. SQLite still
+resolves candidate IDs to files and text inside the same WAL snapshot. A
+packed candidate cursor projects a distance prefix including its boundary
+ties. The ranker extends the prefix when duplicate chunks leave too few
+distinct files. Unchanged vectors retain the chosen HNSW effort. While the
+staged delta is small, graph mutation waits for a gap inferred from recent
+read arrivals. Larger backlogs drain in short slices. This schedules
+derivative maintenance without holding SQLite publication or allowing a
+normal edit burst to switch the whole workspace to a full scan.
+
+A cold graph or an uncovered/beyond-budget delta still uses exact ranking
+against the same SQLite view. This fallback serves the request without
+revoking the calibrated plan or starting a competing quality audit on its
+behalf. The persisted rank revision is an additive metadata key; older
+binaries ignore it, while checkpoint identity validation still covers edits
+made by those binaries.
 
 The graph has a reusable checkpoint under `.mvec/`. The checkpoint pairs a
 digest of the graph payload with a digest of the embedding space, live row
@@ -100,8 +127,11 @@ running `COUNT(*)` per request.
   sampling transaction, and train from that sample outside the writer
   transaction. Activation of the new physical layout must still publish
   atomically against the current index, with a matching embedding space
-  and compatible layout. A rewrite's writer-occupancy and WAL costs need
-  measurement even when the centroid computation runs off the writer.
+  and compatible layout. Auto activation takes the writer after observed
+  document work drains and has its own telemetry event. Clean searches
+  continue on the committed view; edits arriving after the atomic rewrite
+  starts queue behind it. Measure the rewrite's writer occupancy and WAL
+  costs separately from document freshness and centroid computation.
 - Calibrate on distinct real query vectors on the same committed view, with
   a deterministic validation split. Compare wall-clock cost after pricing
   observed file-level misses, low-recall tails, and underfill. The default

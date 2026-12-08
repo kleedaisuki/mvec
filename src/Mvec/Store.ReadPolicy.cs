@@ -9,7 +9,7 @@ internal sealed partial class Store
     private readonly string readerDatabasePath;
 
     private StorageRead BeginStorageRead(int slot, SqliteConnection db, bool automatic, long queueTicks,
-        string? algorithm, TelemetryTrace? trace)
+        SearchPlan ranking, TelemetryTrace? trace)
     {
         if (!automatic && trace is not null)
         {
@@ -24,8 +24,7 @@ internal sealed partial class Store
             policy = GetAdaptiveReaders();
         }
 
-        var plannedMode = algorithm ?? search.Mode;
-        var plan = automatic ? policy.Select(plannedMode) : default;
+        var plan = automatic ? policy.Select(ranking.Name) : default;
         var requested = automatic ? plan.MappingBytes : search.MmapBytes;
         var mapped = policy.Configure(slot, db, requested, automatic, trace);
         if (!automatic)
@@ -38,7 +37,7 @@ internal sealed partial class Store
             trace.Count("storage_reader_limit", plan.Readers);
             trace.Count("storage_readers_active", plan.ActiveReaders);
         }
-        return new(policy, Stopwatch.GetTimestamp(), queueTicks, mapped != 0, plannedMode);
+        return new(policy, Stopwatch.GetTimestamp(), queueTicks, mapped != 0, ranking);
     }
 
     private AdaptiveReaderPolicy GetAdaptiveReaders()
@@ -60,8 +59,8 @@ internal sealed partial class Store
         var now = Stopwatch.GetTimestamp();
         var elapsed = now - read.Started;
         var sqlite = Math.Max(0, elapsed - graphTicks);
-        policy.Observe(reply.Mode, read.Mapped, elapsed * (1000.0 / Stopwatch.Frequency),
-            sqlite * (1000.0 / Stopwatch.Frequency), read.QueueTicks, now, read.PlannedMode == reply.Mode);
+        policy.Observe(read.Ranking, read.Mapped, elapsed * (1000.0 / Stopwatch.Frequency),
+            sqlite * (1000.0 / Stopwatch.Frequency), read.QueueTicks, now, read.Ranking.Name == reply.Mode);
     }
 
     private void DescribeStorageTier(bool automatic, TelemetryTrace? trace)
@@ -73,7 +72,7 @@ internal sealed partial class Store
     private void DisposeAdaptiveReaders() => adaptiveReaders?.Dispose();
 
     private readonly record struct StorageRead(AdaptiveReaderPolicy? Policy, long Started, long QueueTicks, bool Mapped,
-        string PlannedMode);
+        SearchPlan Ranking);
 
     private sealed class AdaptiveReaderPolicy : IDisposable
     {
@@ -108,7 +107,7 @@ internal sealed partial class Store
         private double rankMs;
         private double gapMs;
         private double queueMs;
-        private string latestAlgorithm = "exact";
+        private SearchPlan throughputRanking;
 
         public AdaptiveReaderPolicy(Store store, int slots, int baseline)
         {
@@ -194,14 +193,13 @@ internal sealed partial class Store
                 Volatile.Write(ref readersWaiting, false);
         }
 
-        public (int Tier, int MappingBytes, int Readers, int ActiveReaders) Select(string algorithmHint)
+        public (int Tier, int MappingBytes, int Readers, int ActiveReaders) Select(string algorithm)
         {
             lock (gate)
             {
                 var now = Stopwatch.GetTimestamp();
                 if (tier == 0)
                     return (0, 0, EffectiveReaders, activeReaders);
-                var algorithm = algorithmHint == "auto" ? latestAlgorithm : algorithmHint;
                 if (Volatile.Read(ref mappingUnsupported))
                     return (1, 0, EffectiveReaders, activeReaders);
 
@@ -245,8 +243,8 @@ internal sealed partial class Store
             return effective[slot];
         }
 
-        public void Observe(string algorithm, bool mapped, double elapsedMs, double sqliteMs, long queueTicks, long now,
-            bool mappingSample)
+        public void Observe(SearchPlan ranking, bool mapped, double elapsedMs, double sqliteMs, long queueTicks, long now,
+            bool matchingRank)
         {
             lock (gate)
             {
@@ -257,10 +255,9 @@ internal sealed partial class Store
                 rankMs = Mean(rankMs, Math.Min(elapsedMs, 1000));
                 queueMs = Mean(queueMs, queueTicks * (1000.0 / Stopwatch.Frequency));
                 lastRank = now;
-                latestAlgorithm = algorithm;
                 samples++;
-                if (tier != 0 && mappingSample)
-                    MappingFor(algorithm).Observe(mapped, sqliteMs);
+                if (tier != 0 && matchingRank)
+                    MappingFor(ranking.Name).Observe(mapped, sqliteMs);
 
                 // Compare useful local work with the arrival rate, not with remote query latency.
                 // Queue pressure may promote even when mapped I/O is unprofitable.
@@ -273,11 +270,18 @@ internal sealed partial class Store
                     ResetReaderBudget();
                     ScheduleTrim();
                 }
-                if (tier != 0)
+                if (tier != 0 && matchingRank)
                 {
                     var saturated = activeReaders >= readers && (waiters.Count != 0 || queueTicks > Stopwatch.Frequency / 20_000);
-                    var selected = throughput.Observe(readers, coldReaders, store.automaticReaderLimit, activeReaders,
-                        saturated && EffectiveReaders == readers, elapsedMs);
+                    var selected = readers;
+                    if (throughputRanking != ranking)
+                    {
+                        throughputRanking = ranking;
+                        selected = throughput.Restart(readers);
+                    }
+                    if (selected == readers)
+                        selected = throughput.Observe(readers, coldReaders, store.automaticReaderLimit, activeReaders,
+                            saturated && EffectiveReaders == readers, elapsedMs);
                     if (readers != selected)
                     {
                         readers = selected;
@@ -398,6 +402,7 @@ internal sealed partial class Store
         private void ResetReaderBudget()
         {
             readers = coldReaders;
+            throughputRanking = default;
             throughput.Reset();
         }
 
@@ -466,13 +471,20 @@ internal sealed partial class Store
                     return limit;
                 referenceReaders = limit;
                 referenceRate = rate;
-                return Math.Min(maximum, limit + Math.Max(1, limit / 2));
+                return Math.Min(maximum, limit < 4 ? limit * 2 : limit + limit / 2);
             }
 
             public void Reset()
             {
                 serviceMs = referenceRate = 0;
                 referenceReaders = samples = underused = cooldown = 0;
+            }
+
+            public int Restart(int readers)
+            {
+                var previous = referenceReaders;
+                Reset();
+                return previous != 0 ? previous : readers;
             }
         }
 

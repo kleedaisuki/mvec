@@ -78,7 +78,9 @@ internal sealed partial class Store : IDisposable
             if (!Equals(wal.ExecuteScalar(), "wal"))
                 throw new InvalidOperationException("The index database requires SQLite WAL mode.");
             Initialize(config);
-            ivfAvailable = Meta(writer, "mode") == "ann";
+            var view = ReadRankView(writer);
+            ivfAvailable = view.Trained;
+            indexRevision = view.Revision;
             reader = OpenQueryReader(overflow: false);
         }
         catch
@@ -281,8 +283,6 @@ internal sealed partial class Store : IDisposable
 
     public void TrainIfReady()
     {
-        if (PublishPreparedIvf())
-            return;
         if (search.Mode != "ann" || Meta(writer, "mode") == "ann")
             return;
         using var count = Sql(writer, "SELECT count(*) FROM vectors");
@@ -310,34 +310,59 @@ internal sealed partial class Store : IDisposable
     }
 
     private SearchReply SearchSnapshot(SqliteConnection db, byte[] vector, int k, SearchPlan plan, bool includeText,
-        out long graphTicks, TelemetryTrace? trace = null, bool measureGraph = false)
-    {
-        var revision = Volatile.Read(ref indexRevision);
-        using var tx = db.BeginTransaction(deferred: true);
-        var trained = Meta(db, "mode", tx) == "ann";
-        if (revision != Volatile.Read(ref indexRevision))
-            revision = -1;
-        return RankSnapshot(db, tx, revision, trained, vector, k, plan, includeText, out graphTicks, trace, measureGraph);
-    }
-
-    private SearchReply RankSnapshot(SqliteConnection db, SqliteTransaction tx, long revision, bool trained,
-        byte[] vector, int k, SearchPlan plan, bool includeText, out long graphTicks, TelemetryTrace? trace = null,
+        out long graphTicks, out RankFallback fallback, out long revision, TelemetryTrace? trace = null,
         bool measureGraph = false)
     {
+        using var tx = db.BeginTransaction(deferred: true);
+        return RankSnapshot(db, tx, null, vector, k, plan, includeText, out graphTicks, out fallback, out revision,
+            trace, measureGraph);
+    }
+
+    private SearchReply RankSnapshot(SqliteConnection db, SqliteTransaction tx, RankView? view,
+        byte[] vector, int k, SearchPlan plan, bool includeText, out long graphTicks, out RankFallback fallback,
+        out long revision, TelemetryTrace? trace = null, bool measureGraph = false)
+    {
         graphTicks = 0;
-        if (plan.Algorithm == SearchAlgorithm.Hnsw && (revision & 1) == 0
-            && TrySearchHnsw(db, tx, revision, vector, k, includeText, plan.Effort, ref graphTicks, measureGraph, trace) is { } graph)
+        fallback = RankFallback.None;
+        if (plan.Algorithm == SearchAlgorithm.Hnsw)
         {
-            trace?.Count("hnsw_ef", plan.Effort);
-            if (graph.Hits.Length == k)
-                return graph;
-            using var count = Sql(db, "SELECT count(*) FROM files", tx);
-            if (graph.Hits.Length >= (long)count.ExecuteScalar()!)
-                return graph;
-            trace?.Count("hnsw_fallback_exact", 1);
+            fallback = RankFallback.Unavailable;
+            var index = Volatile.Read(ref hnsw);
+            SearchReply? graph = null;
+            var leaseStarted = trace?.Stamp() ?? 0;
+            var leased = index?.EnterRead() == true;
+            trace?.Phase("hnsw_lease_wait", leaseStarted);
+            if (leased)
+            {
+                try
+                {
+                    // Pin the graph before the first SQLite read anchors this WAL view.
+                    view ??= ReadRankView(db, tx);
+                    graph = TrySearchHnsw(index!, db, tx, view.Value.Revision, vector, k, includeText, plan.Effort,
+                        ref leased, ref graphTicks, measureGraph, trace);
+                }
+                finally { if (leased) index!.ExitRead(); }
+            }
+            if (graph is not null)
+            {
+                trace?.Count("hnsw_ef", plan.Effort);
+                if (graph.Hits.Length == k || !HasMoreFiles(db, tx, graph.Hits.Length))
+                {
+                    revision = view!.Value.Revision;
+                    fallback = RankFallback.None;
+                    return graph;
+                }
+                fallback = RankFallback.Underfilled;
+            }
+            trace?.Count(fallback == RankFallback.Unavailable ? "hnsw_unavailable" : "hnsw_fallback_exact", 1);
         }
 
+        var state = view ?? ReadRankView(db, tx);
+        revision = state.Revision;
+        var trained = state.Trained;
         var ann = trained && plan.Algorithm == SearchAlgorithm.Ivf;
+        if (plan.Algorithm == SearchAlgorithm.Ivf && !ann)
+            fallback = RankFallback.Unavailable;
         var mode = ann ? "ann" : "exact";
         var budget = ann ? k * plan.Candidates : k;
         // The unquantized IVF index is exact when searched across all its buckets.
@@ -376,8 +401,9 @@ internal sealed partial class Store : IDisposable
             if (available is null)
             {
                 using var count = Sql(db, """
-                    SELECT (SELECT count(*) FROM vectors),(SELECT count(*) FROM files)
-                    """, tx);
+                    SELECT (SELECT count(*) FROM vectors),
+                        (SELECT count(*) FROM (SELECT 1 FROM files LIMIT $k))
+                    """, tx, ("$k", k));
                 using var counts = count.ExecuteReader();
                 counts.Read();
                 available = Math.Min(counts.GetInt64(0), MaxCandidates);
@@ -396,6 +422,13 @@ internal sealed partial class Store : IDisposable
             // Exhausted the selected partitions; extra candidates from those same partitions cannot help.
             probe = probe < .5 ? 2 * probe : MaxBuckets;
         }
+    }
+
+    private static bool HasMoreFiles(SqliteConnection db, SqliteTransaction tx, int returned)
+    {
+        using var more = Sql(db, "SELECT EXISTS(SELECT 1 FROM files LIMIT 1 OFFSET $returned)", tx,
+            ("$returned", returned));
+        return (long)more.ExecuteScalar()! != 0;
     }
 
     public (long Files, long Chunks, long Vectors, string Mode, string Vec1) Statistics()

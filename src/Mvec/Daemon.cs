@@ -138,7 +138,7 @@ internal static class Daemon
                 || string.IsNullOrWhiteSpace(request.Query) || request.Query.Length > 16000)
                 return Reply.Fail("invalid_request", "search requires a query of 1–16000 characters, top_k of 1–100, mode exact, ann, hnsw or auto, and consistency fresh, snapshot or auto.");
             var started = trace?.Stamp() ?? 0;
-            var refresh = indexer.RefreshAsync(indexing.Token, consistency, trace);
+            var refresh = indexer.RefreshAsync(indexing.Token, consistency, trace, token);
             var concurrentQuery = config.Search.OverlapQuery && !refresh.IsCompleted
                 ? QueryAsync(request.Query, trace, token).AsTask()
                 : null;

@@ -65,7 +65,9 @@ uses existing Voyage Code 4 embeddings from Forge.
   with searches, report query tail and completion rates during the same
   write schedule, and run a final fresh drain that verifies each edited
   file's hash in committed SQLite. The standalone query phase is the
-  recall comparison, since the edits change the ranking reference.
+  recall comparison, since the edits change the ranking reference. With
+  telemetry, summarize joint algorithm, effort, storage policy, resource
+  tier and reader limit separately for standalone and mixed replies.
 
 Example (paths to separately published binaries; `numpy` and `h5py` are
 the only additional Python dependencies):
@@ -363,3 +365,320 @@ and 4,096 for this graph and workload. The AVX2 improvement is about
 costs. Direct measurements exclude SQLite, daemon IPC, embedding playback,
 queueing, and revision-fallback costs. A 20× median end-to-end gain against
 the paired exact reference requires a total below 22.24 ms.
+
+### Committed dual-auto comparison
+
+The published build of `c09f791` used algorithm `auto` in both cases.
+One case requested storage `auto`; the other fixed storage at
+`snapshot`. They ran sequentially in that order on CPUs 0–5, each with
+the same copied graph checkpoint, replay endpoint, 64 warmup inputs,
+192 held-out inputs and four IPC clients. The warmup ran for at least 90 s;
+the approximate-path readiness deadline was 180 s. The edit replay then
+issued 60 atomic edits at 10 ms intervals, with a 10 ms document embedding
+delay on loopback. The standalone reference uses actual prior exact
+file IDs from the identical held-out inputs. The mixed replay records
+the algorithm and storage decisions of each search and separately verifies
+the 60 committed hashes after a fresh drain. That verification measures
+eventual publication; the per-request age of returned contents requires
+a different oracle.
+
+| Read-only policy | Actual algorithm and storage | IPC p50/p95 | queries/s | Mean/p05 file Recall@10 | Median / QPS speedup vs prior exact |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Prior exact / fresh | exact / fresh | 444.84 / 533.80 ms | 8.76 | 100% / 100% | 1.00× / 1.00× |
+| Auto algorithm / auto storage | HNSW ef288 / fresh, tier 1 | 8.76 / 16.11 ms | 408.90 | 88.39% / 50% | 50.76× / 46.68× |
+| Auto algorithm / fixed snapshot | HNSW ef144 / snapshot | 6.89 / 12.58 ms | 520.39 | 82.19% / 20% | 64.58× / 59.41× |
+
+Each row had 192 queries with ten different file IDs. In dual-auto, the
+reader caps were two for 18 queries, three for 110 and four for 64; the
+fixed case had four throughout. Dual-auto used a nonzero, approximately
+251 MiB mapping window on 37 of the 192 replies. Its tier 1 decision
+enables reader and mapping adaptation; individual reads may use a zero
+mapping window. Both cases used the same binary and requested automatic
+algorithm choice, but selected different efforts. The earlier byte-identical
+fixed-snapshot replay selected ef288. These figures compare observed
+policy outcomes, including calibration, rather than estimating a
+storage-only effect at matched effort.
+
+| Policy during 60 edits | Actual HNSW / exact | Actual snapshot / fresh | IPC p50/p95/p99 | queries/s | Finished within scheduled edit window |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Auto algorithm / auto storage | 178 / 14 | 47 / 145 | 9.44 / 705.94 / 2,262.46 ms | 47.31 | 48 / 192 |
+| Auto algorithm / fixed snapshot | 192 / 0 | 192 / 0 | 8.79 / 13.98 / 24.26 ms | 429.06 | 192 / 192 |
+
+Dual-auto stayed at tier 1 and used reader caps of three for 73 replies
+and four for 119. Its 47 snapshot replies used ef288. The 145 fresh
+replies comprised 131 ef288 and 14 exact. The HNSW slices had daemon p95
+at most 19.76 ms; the exact/fresh slice had a daemon median of 834.58 ms,
+and five of those requests waited between 1.16 and 1.64 s at the refresh
+barrier. The fixed-snapshot case used four lanes and ef144 throughout,
+so its concurrent replies avoided that barrier. Both cases verified
+all 60 edits after the workload and a final fresh drain. That drain
+took 450.95 ms after dual-auto and 2,007.44 ms after fixed snapshot;
+the drain clocks start after each arm's own work, so these times measure
+the remaining wait at that point rather than total publication cost.
+
+### Storage policy at fixed HNSW effort
+
+A second pair used the same committed build, CPU affinity, replay endpoint,
+graph, held-out queries and edit schedule. It requested `mode=hnsw`
+and `hnsw_ef=288` in both arms, varying only storage consistency:
+`auto` followed by `snapshot`. Each arm completed at least 64 warmup
+queries and used a 45 s deadline for eight successive HNSW replies.
+This keeps the configured algorithm and effort fixed. During real updates,
+exact remains the fallback when the graph and SQLite revision cannot be
+used together; such fallback is part of the observed policy outcome.
+
+| Read-only storage policy | Actual storage | IPC p50/p95 | queries/s | Median / QPS speedup vs prior exact |
+| --- | --- | ---: | ---: | ---: |
+| Auto | 192 fresh, tier 1 | 7.87 / 14.37 ms | 460.31 | 56.49× / 52.55× |
+| Fixed snapshot | 192 snapshot | 6.96 / 12.85 ms | 496.05 | 63.94× / 56.63× |
+
+Every read-only request used HNSW ef288. The arms returned identical
+ordered file lists for all 192 requests, yielding 88.39% mean and 50%
+p05 recall against the prior exact file IDs. Auto used reader limits of
+two for 14, three for 140 and four for 38 replies; fixed snapshot used
+four throughout. This comparison therefore holds the realized algorithm
+and output constant for the read-only phase.
+
+| Storage policy during edits | Actual HNSW / exact | Actual snapshot / fresh | IPC p50/p95/p99 | queries/s |
+| --- | ---: | ---: | ---: | ---: |
+| Auto | 169 / 23 | 25 / 167 | 9.68 / 553.37 / 801.55 ms | 63.29 |
+| Fixed snapshot | 172 / 20 | 192 / 0 | 10.25 / 466.10 / 880.37 ms | 71.37 |
+
+Both arms retained a hundreds-of-milliseconds mixed exact tail. In
+those exact replies, auto's refresh-wait, SQLite-search and SQLite-lane
+queue p95 were 241.69, 709.29 and 279.95 ms, respectively. Fixed
+snapshot's corresponding p95s were 0.01, 872.26 and 419.03 ms. Lane
+queue time is part of SQLite-search time. Auto's slowest daemon reply
+took 918.02 ms, including 241.38 ms at the refresh barrier and
+676.52 ms in SQLite. Its refresh ID
+`6ad634dbbdfc41ebb98ebe7750d27a09` correlates with the pass that
+committed 17 files. The slowest fixed-snapshot reply took 902.57 ms
+with 8 µs at the barrier and 901.01 ms in SQLite, of which 419.03 ms
+was lane queue. Explicit snapshot removes the per-request refresh
+barrier in this replay; revision-compatible graph availability and
+queued exact work still determine the tail. Both arms verified all 60
+edited hashes after a final fresh drain.
+
+### Dual-auto fallback and maintenance attribution
+
+The follow-up candidate with distinct graph-unavailability telemetry and
+IVF publication scheduling replayed the same dual-auto workload against
+the committed arm above. It reused the same graph checkpoint and
+produced the identical ordered file lists in all 192 read-only requests.
+Both arms used HNSW ef288 with fresh admission and tier 1 during that
+phase; mean/p05 recall against prior exact was 88.39%/50%.
+
+| Dual-auto build | Read-only IPC p50/p95 | Read-only queries/s | Mixed IPC p50/p95/p99 | Mixed queries/s |
+| --- | ---: | ---: | ---: | ---: |
+| Committed `c09f791` | 8.76 / 16.11 ms | 408.90 | 9.44 / 705.94 / 2,262.46 ms | 47.31 |
+| Attribution follow-up | 8.84 / 17.29 ms | 393.27 | 9.98 / 740.16 / 2,715.73 ms | 43.24 |
+
+During edits, the candidate served 179 HNSW replies and 13 exact;
+every exact reply had `hnsw_unavailable=1`, with zero underfill
+fallbacks. HNSW ef288 served later requests, including after the last
+recorded unavailable admission. Storage selected 151 fresh and 41
+snapshot replies, and the reader cap stayed at four. The earlier arm
+returned 178 HNSW and 14 exact replies, without the unavailable
+reason in its telemetry; it used caps of three or four. Both arms
+verified all 60 hashes after a fresh drain.
+
+The candidate's dedicated `ivf_publication` event took 24.85 s and
+ended during warmup, before the document edits. The slowest mixed
+daemon reply took 3.074 s: 1.987 s at the refresh barrier and
+1.087 s in SQLite, including 542 ms of lane queue. Its refresh ID
+`6c64fffbe8b943609a51d0505f1efdcd` identifies the 58-file pass,
+which waited 1.763 s in the refresh queue. The preceding two-file
+pass `3af00aa642334f2c94a92c51b14ce94c` spent 1.747 s in
+`index_write`. These measurements distinguish an unavailable graph
+from an underfilled search and locate the remaining tail inside the
+document refresh and exact read paths. The paired replay demonstrates
+clearer attribution; the candidate's measured latency was higher in
+this sample.
+
+### Instrumented dual-auto attainment
+
+The primary comparison uses the full grouped GloVe fixture, 192 held-out
+requests, four clients, 60 edits at 10 ms intervals, and the 10 ms
+loopback document-embedding delay. The exact/fresh denominator,
+`c09f791` dual-auto and the integrated overlay/deadline candidate use
+the same endpoint and CPU affinity. Both approximate executables start
+from the same saved graph. Read-only recall uses the current exact
+file IDs. The historical 740 ms-p95 candidate uses this same query
+and edit stream with earlier instrumentation, so its figures are
+context rather than a second exact denominator.
+
+The publication observer runs a single read-only SQLite connection on
+another thread and samples the 60 edited hashes with one indexed lookup
+statement per 20 ms period. Each atomic rename has before/after
+timestamps on the same monotonic clock as the client request. A missing
+hash recorded during a probe gives a lower bound on when publication
+can have occurred; a present hash gives an upper bound. These bounds
+describe publication backlog at request start and reply, and are separate
+from the exact snapshot read by a request and the versions in its hits.
+The benchmark runs the 16-query same-revision exact comparison after the
+timed phase and fresh drain. Each timed request still performs its
+normal IPC; the observer issues its queries on its independent schedule.
+Query throughput ends at the last measured reply. The output also
+reports the completion interval for **all** replies and **all** edit
+publications; dividing the request count by that interval gives a
+separate batch rate through publication, rather than a request latency
+or throughput measurement.
+
+| Policy/build | Read-only p50/p95 | Read-only queries/s | Mean/p05 file recall | Mixed p50/p95/p99 | Mixed queries/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Prior exact/fresh | 437.97 / 495.49 ms | 9.05 | 100% / 100% | 510.71 / 793.37 / 885.02 ms | 8.80 |
+| `c09f791` dual-auto | 14.94 / 27.19 ms | 240.60 | 90.42% / 50% | 12.51 / 708.85 / 3,009.76 ms | 39.03 |
+| Pre-overlay dual-auto, historical | 8.84 / 17.29 ms | 393.27 | 88.39% / 50% | 9.98 / 740.16 / 2,715.73 ms | 43.24 |
+| Overlay and deadline dual-auto | 9.66 / 18.43 ms | 376.46 | 88.39% / 50% | 10.45 / 441.36 / 806.41 ms | 74.38 |
+| Graph-lease dual-auto | 7.90 / 14.13 ms | 448.29 | 88.39% / 50% | 17.70 / 32.31 / 35.64 ms | 215.99 |
+| Binary-pairs dual-auto | 8.66 / 15.30 ms | 411.18 | 92.55% / 60% | 22.36 / 42.41 / 47.16 ms | 181.06 |
+| In-memory merged dual-auto | 6.36 / 12.77 ms | 545.85 | 88.39% / 50% | 10.44 / 18.61 / 26.37 ms | 346.48 |
+| Deferred graph work / stack scratch dual-auto | 6.02 / 11.40 ms | 588.93 | 82.19% / 20% | 8.17 / 15.67 / 20.15 ms | 435.16 |
+
+The new matched denominators require a read-only p50 at or below 10.95 ms
+and a p95 at or below 12.39 ms for 40×. Mixed requires at least
+352.10 queries/s and p50/p95 at or below 12.77/19.83 ms. The overlay
+candidate reached 45.33× read-only p50 and 41.59× read-only throughput,
+with 26.88× at p95. Mixed reached 48.89× p50, 1.80× p95 and 8.45×
+throughput. The absolute tail improved over both dual-auto controls,
+and this overlay candidate remained below the p95 and mixed-throughput
+targets.
+
+The candidate used ef288 for all read-only replies. In mixed traffic,
+172 used HNSW and 20 used exact, all with the graph-unavailable counter;
+six HNSW replies used an overlay (16 median and 512 maximum changed
+IDs), and 16 requests expired their fresh wait budget. Actual storage
+was fresh for 107 replies and snapshot for 85. Median rename-to-commit
+was bounded at 323–349 ms in the candidate and 2,103–2,125 ms in the
+committed run. The faster candidate also completed more replies while
+edits were definitely pending: 81 of 192 versus 29 of 192. All 60
+hashes were subsequently observed and verified in both runs. The
+post-drain recall sample gave 94.38% mean and 70% p05 for the candidate
+against exact on the updated snapshot.
+
+A second candidate leased the graph before anchoring the SQLite view
+and yielded graph mutation between query leases. This run served
+all 192 mixed queries with HNSW ef288, with no uncovered overlay or
+exact fallback. Of these, 181 used an overlay (592 median and 880
+maximum changed IDs); 47 replies used fresh and 145 used snapshot.
+Read-only p50/p95/throughput speedups reached 55.45×/35.06×/49.53×.
+Mixed speedups reached 28.85×/24.56×/24.54×. The mixed daemon p95s were
+3.06 ms in graph search, 10.17 ms waiting for a graph lease, 11.39 ms in
+materialization, 9.52 ms in the SQLite lane queue and 25.10 ms for
+the enclosing SQLite phase; these nested timings overlap. Median
+rename-to-commit was bounded at 43–72 ms, all 60 edits were observed,
+and 142 of 192 replies had at least one definitely pending edit.
+Post-drain mean/p05 recall on the same comparison subset was
+94.38%/70%.
+
+The binary-pairs diagnostic selected ef576 and returned 192 HNSW replies
+under edits. Its mixed materialization p95 remained 11.08 ms, close to
+the graph-lease arm's 11.39 ms. Actual effort and reader limits differed
+across replays, so their overall timings compare adaptive operating
+points. The in-memory merged run selected ef288, scored the live delta
+before file projection, and shortened the graph lease. All 192 mixed
+replies used HNSW, with 166 overlays (360 median and 656 maximum IDs)
+and four reader lanes throughout. Mixed materialization and graph-lease
+p95 were 3.05 and 5.86 ms. It reached 68.91× read-only p50, 38.80×
+read-only p95 and 60.31× read-only throughput; mixed reached 48.93×
+p50, 42.62× p95 and 39.36× throughput. Against the 40× target the
+remaining gaps were 12.77 ms measured versus 12.39 ms required for
+read-only p95, and 346.48 versus 352.10 mixed queries/s.
+
+The merged run observed all 60 hash publications, with median rename-to-commit
+bounded at 38–66 ms and 190 of 192 replies seeing at least one definitely
+pending publication at reply time. Three replies used fresh and 189 used
+snapshot; there were 19 expired fresh attempts. An offline live-view
+oracle checked all 192 mixed file rankings using the saved query windows,
+edited-hash observation bounds, and exact old/new vectors. It reproduced
+every pre-edit exact reference set before comparing the mixed replies.
+Possible/guaranteed exact Top 10 intervals yielded the same 88.39% mean
+and 50% p05 recall bound in this replay. The uncertainty calculation
+allows edit states that vary within the observation interval, and
+performs its vector calculations after the timed requests.
+
+The deferred-work candidate used quiet gaps for bounded graph mutations
+and stack scratch buffers for common candidate sizes. This run attained
+all six 40× checks on the moderate workload: read-only median/p95/QPS
+speedups were 72.72×/43.45×/65.07×, and mixed speedups were
+62.52×/50.64×/49.44×. It selected ef144, affirmatively trading recall
+for latency against the merged ef288 point. All 192 mixed replies used
+HNSW, with 157 overlays (336 median and 640 maximum IDs) and four reader
+lanes. The mixed graph-lease p95 was 2.10 ms, compared with 5.86 ms for
+merged. Actual storage was snapshot on 188 of 192 mixed replies, with
+16 expired fresh attempts. All 60 hash publications were observed
+(57–90 ms median rename-to-commit bounds); each mixed reply still had a
+definitely pending publication somewhere in the write set. The offline
+oracle confirmed the same 82.19% mean / 20% p05 live mixed recall bounds.
+The separate 16-query settled check measured 88.13% / 30%.
+
+The last reply arrived at 441 ms, after 44 of 60 renames and at least
+35 known publications. All replies and all edit publications completed
+within 650–672 ms, equivalent to 286–295 queries/s for that combined
+batch (32.45–33.56× the exact arm); the request-only throughput above
+measures the faster reply path while updates are still in flight.
+
+A separate same-effort diagnostic used the final executable with
+`mode=hnsw,hnsw_ef=288,consistency=auto`, the same moderate workload,
+and 64 warmup requests plus graph readiness. Read-only p50/p95
+were 6.63/12.15 ms at 537.74 queries/s; mixed p50/p95/p99 were
+10.01/17.59/20.36 ms at 378.42 queries/s. All replies used HNSW ef288
+and read-only mean/p05 recall was 88.39%/50%, matching the previous
+merged operating point. Against the same exact denominator, this
+diagnostic reached 66.04×/40.77×/59.41× read-only p50/p95/throughput and
+51.00×/45.11×/42.99× mixed. Its live mixed recall bounds also agreed
+at 88.39% mean and 50% p05. It demonstrates the higher-recall engine
+operating point alongside, rather than in place of, the independently
+measured dual-auto choice.
+
+A separate 24,576-vector ranked-edit text control returned editable file
+payloads by targeting high-frequency held-out hits. It observed eight
+revision-zero and 32 revision-one hits with the committed build, and
+four revision-zero and 31 revision-one hits with the overlay build.
+The count of version-zero edited hits for queries started after the
+new hash was known committed was zero in both replays. This measures
+versions in returned hits at this smaller scale, where both automatic
+algorithms chose exact; the full-size latency table uses the regular
+location-only mix.
+
+### Full-corpus higher edit pressure
+
+A separate full-scale pair kept the same held-out queries and graph,
+increased the burst to 96 edits spaced 6 ms apart, and used a 75 ms
+loopback document-embedding delay. The exact/fresh denominator was
+replayed with that edit schedule and the same observer. It is separate
+from the moderate-workload denominator.
+
+| Policy/build | Read-only p50/p95 | Read-only queries/s | Mixed p50/p95/p99 | Mixed queries/s |
+| --- | ---: | ---: | ---: | ---: |
+| Prior exact/fresh | 414.09 / 463.73 ms | 9.54 | 563.77 / 790.48 / 1,126.74 ms | 8.40 |
+| In-memory merged dual-auto | 8.36 / 17.80 ms | 390.92 | 9.78 / 29.04 / 57.36 ms | 317.55 |
+| Deferred graph work / stack scratch dual-auto | 5.93 / 11.63 ms | 581.33 | 5.40 / 12.21 / 25.57 ms | 603.31 |
+
+The merged run reached 57.66× mixed p50, 27.22× mixed p95 and
+37.80× mixed throughput. All 192 mixed replies used HNSW ef288 with
+snapshot admission; 106 included an overlay (256 median and maximum IDs)
+and eight had expired fresh attempts. The live-view oracle reproduced
+every pre-edit exact set and bounded mixed recall at 88.39% mean and
+50% p05. All 96 edit hashes were observed in both arms. Median
+rename-to-commit was bounded at 519–544 ms for merged and 689–715 ms
+for prior exact. The observer saw at least one definitely pending
+publication at every merged reply, versus four replies in the exact
+arm. This stress measurement exposes the throughput/publication trade
+at a longer provider delay while keeping the observed exact denominator
+and quality reference specific to the workload.
+
+The deferred-work arm attained 104.37×/64.75×/71.82× on mixed
+p50/p95/throughput. Read-only p50 and throughput reached 69.86×
+and 60.92×; read-only p95 was 39.89× against the independent stress
+reference. It served all 192 mixed replies with HNSW ef144 and snapshot
+admission, with 123 overlays (32 median and 288 maximum IDs). The live
+oracle checked all exact anchor sets and gave 82.19% mean / 20% p05
+recall in both read-only and mixed. All 96 hashes were observed;
+median rename-to-commit was bounded at 452–475 ms. The timed replies
+finished by 318 ms, when 53 of the 96 renames had happened and 18
+publications were known. The all-replies-plus-publication completion
+interval was 1,120–1,142 ms, equivalent to 168–171 queries/s, or
+20.01–20.41× the exact arm. That combined batch rate includes the
+remaining scheduled writes and their publication, while the 603.31
+queries/s rate describes reply completions during the overlapping burst.

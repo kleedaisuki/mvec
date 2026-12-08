@@ -13,12 +13,22 @@ internal sealed partial class Store
     private Task? ivfWorker;
     private PreparedIvf? preparedIvf;
     private long nextIvfSample;
-    private long firstAutoBuild;
+    private long lastAlgorithmWrite;
+    private int ivfBucketForecast;
     private long layoutEpoch;
     private volatile bool ivfAvailable;
     private volatile bool algorithmsStopping;
 
-    public bool HasAlgorithmMaintenance => Volatile.Read(ref preparedIvf) is not null;
+    public bool HasAlgorithmMaintenance => Volatile.Read(ref preparedIvf) is { } candidate
+        && CanPrepareAlternative(candidate.Demand, candidate.Buckets, candidate.Preparation);
+
+    private void MarkAlgorithmWrite() => Volatile.Write(ref lastAlgorithmWrite, Stopwatch.GetTimestamp());
+
+    private long WriteSilence()
+    {
+        var written = Volatile.Read(ref lastAlgorithmWrite);
+        return written == 0 ? long.MaxValue : Stopwatch.GetTimestamp() - written;
+    }
 
     private SearchPlan ChoosePlan(string policy, int k, bool includeText)
     {
@@ -28,10 +38,9 @@ internal sealed partial class Store
                 return new(SearchAlgorithm.Ivf, search.Probe, search.Candidates);
             case "hnsw":
                 EnsureHnsw();
-                return HnswReady(Volatile.Read(ref indexRevision))
-                    ? new(SearchAlgorithm.Hnsw, Effort: search.HnswEf) : SearchPlan.Exact;
+                return new(SearchAlgorithm.Hnsw, Effort: search.HnswEf);
             case "auto":
-                return algorithmPlanner.Choose(k, includeText, Available(Volatile.Read(ref indexRevision)), CurrentAlgorithmEpoch);
+                return algorithmPlanner.Choose(k, includeText, CurrentAlgorithmEpoch);
             default:
                 return SearchPlan.Exact;
         }
@@ -40,24 +49,27 @@ internal sealed partial class Store
     private SearchOptionsAvailable Available(long revision) => new(ivfAvailable, (revision & 1) == 0 && HnswReady(revision));
     private AlgorithmEpoch CurrentAlgorithmEpoch => new(Volatile.Read(ref layoutEpoch), HnswGeneration);
 
-    private void ObserveAlgorithm(SearchKey key, long revision, long elapsed, long queue, SearchReply primary)
+    private void ObserveAlgorithm(SearchKey key, long revision, long elapsed, long queue, SearchReply primary,
+        RankFallback fallback)
     {
         if (algorithmsStopping)
             return;
-        var observed = Volatile.Read(ref indexRevision);
-        var available = Available(observed);
-        var hot = algorithmPlanner.Observe(key.Plan, key.Count, key.IncludeText, elapsed, queue, primary, available);
-        if (hot)
-            OfferIndexPreparation(primary.Mode == "exact");
+        var hot = algorithmPlanner.Observe(key.Plan, key.Count, key.IncludeText, elapsed, queue, primary, fallback);
+        if (hot && key.Plan == SearchPlan.Exact && primary.Mode == "exact")
+            OfferIndexPreparation(new(key.Count, key.IncludeText));
 
+        if (fallback == RankFallback.Unavailable)
+            return;
+        var available = Available(Volatile.Read(ref indexRevision));
         if (!available.Ivf && !available.Hnsw)
             return;
         var layout = CurrentAlgorithmEpoch;
         lock (algorithmMaintenance)
         {
-            if (algorithmsStopping || auditWorker is { IsCompleted: false })
+            if (algorithmsStopping || auditWorker is { IsCompleted: false } || ivfWorker is { IsCompleted: false })
                 return;
-            if (algorithmPlanner.TryAudit(key.Count, key.IncludeText, key.Vector, key.Plan, available, layout) is not { } audit)
+            if (algorithmPlanner.TryAudit(key.Count, key.IncludeText, key.Vector, key.Plan, available, layout,
+                    elapsed, queue, WriteSilence()) is not { } audit)
                 return;
             auditWorker = Task.Run(() => Audit(key, audit, revision, layout, primary, elapsed));
         }
@@ -80,20 +92,22 @@ internal sealed partial class Store
                 static state => SQLitePCL.raw.sqlite3_interrupt(((SqliteConnection)state!).Handle!), db);
             if (algorithmsStopping)
                 return;
-            var revision = Volatile.Read(ref indexRevision);
             using var tx = db.BeginTransaction(deferred: true);
-            var trained = Meta(db, "mode", tx) == "ann";
-            if ((revision & 1) != 0 || revision != Volatile.Read(ref indexRevision) || !Available(revision).Includes(sample.Plan))
+            var view = ReadRankView(db, tx);
+            if (view.Revision != primaryRevision || !Available(view.Revision).Includes(sample.Plan))
                 return;
 
             // Snapshot quality uses one WAL transaction, including during write bursts. Obtain any graph
             // candidates first; the graph lease binds them to this SQLite snapshot at retrieval time.
             var approx = primary;
             approxTime = primaryTime;
-            if (primaryRevision != revision || key.Plan != sample.Plan || primary.Mode != sample.Plan.Name)
+            if (key.Plan != sample.Plan || primary.Mode != sample.Plan.Name)
             {
                 var start = Stopwatch.GetTimestamp();
-                approx = RankSnapshot(db, tx, revision, trained, key.Vector, key.Count, sample.Plan, key.IncludeText, out _, trace);
+                approx = RankSnapshot(db, tx, view, key.Vector, key.Count, sample.Plan, key.IncludeText,
+                    out _, out var disposition, out _, trace);
+                if (disposition == RankFallback.Unavailable)
+                    return;
                 approxTime = Stopwatch.GetTimestamp() - start;
             }
             if (layout != CurrentAlgorithmEpoch)
@@ -101,10 +115,11 @@ internal sealed partial class Store
             fallback = approx.Mode != sample.Plan.Name;
             var exact = primary;
             exactTime = primaryTime;
-            if (primaryRevision != revision || primary.Mode != "exact")
+            if (primary.Mode != "exact")
             {
                 var start = Stopwatch.GetTimestamp();
-                exact = RankSnapshot(db, tx, revision, trained, key.Vector, key.Count, SearchPlan.Exact, key.IncludeText, out _);
+                exact = RankSnapshot(db, tx, view, key.Vector, key.Count, SearchPlan.Exact, key.IncludeText,
+                    out _, out _, out _);
                 exactTime = Stopwatch.GetTimestamp() - start;
             }
             var paths = new HashSet<string>(exact.Hits.Select(static h => h.Path), StringComparer.Ordinal);
@@ -130,41 +145,48 @@ internal sealed partial class Store
         }
         finally
         {
-            algorithmPlanner.Complete(sample, Available(Volatile.Read(ref indexRevision)), layout,
+            algorithmPlanner.Complete(sample, layout,
                 exactTime, approxTime, found, expected, overlap, fallback, Stopwatch.GetTimestamp() - started);
         }
     }
 
-    private void OfferIndexPreparation(bool stillScanningExactly)
+    private bool CanPrepareAlternative(LayoutDemand demand, int buckets, long preparation = 0)
     {
-        var now = Stopwatch.GetTimestamp();
-        if (Interlocked.CompareExchange(ref firstAutoBuild, now, 0) == 0)
-            EnsureHnsw();
-        else if (!HnswReady(Volatile.Read(ref indexRevision)))
+        if (algorithmsStopping || ivfAvailable)
+            return false;
+        var revision = Volatile.Read(ref indexRevision);
+        if ((revision & 1) != 0)
+            return false;
+        var graphReady = HnswReady(revision);
+        return algorithmPlanner.CanPrepareAlternativeLayout(demand.Count, demand.IncludeText, CurrentAlgorithmEpoch,
+            graphReady, HnswPreparationInProgress, buckets, preparation, WriteSilence());
+    }
+
+    private void OfferIndexPreparation(LayoutDemand demand)
+    {
+        if (!HnswReady(Volatile.Read(ref indexRevision)))
             EnsureHnsw();
 
-        // Give the graph admission its own window before considering a second durable layout.
-        // IVF preparation stays off the search lanes and only one sample can exist at a time.
-        if (!stillScanningExactly || ivfAvailable || now - Volatile.Read(ref firstAutoBuild) < Stopwatch.Frequency * 2
-            || !algorithmPlanner.CanPrepareAlternativeLayout()
-            || now < Volatile.Read(ref nextIvfSample))
+        var now = Stopwatch.GetTimestamp();
+        if (now < Volatile.Read(ref nextIvfSample) || Volatile.Read(ref preparedIvf) is not null
+            || !CanPrepareAlternative(demand, Volatile.Read(ref ivfBucketForecast)))
             return;
         lock (algorithmMaintenance)
         {
             if (algorithmsStopping || ivfAvailable || preparedIvf is not null || ivfWorker is { IsCompleted: false }
-                || now < nextIvfSample)
+                || auditWorker is { IsCompleted: false } || now < nextIvfSample)
                 return;
-            Volatile.Write(ref nextIvfSample, now + Stopwatch.Frequency * 30);
-            ivfWorker = Task.Run(PrepareIvf);
+            ivfWorker = Task.Run(() => PrepareIvf(demand));
         }
     }
 
-    private void PrepareIvf()
+    private void PrepareIvf(LayoutDemand demand)
     {
         using var trace = TelemetryTrace.Start("ivf_preparation", "search");
+        var started = Stopwatch.GetTimestamp();
         try
         {
-            if (algorithmsStopping || ivfAvailable)
+            if (!CanPrepareAlternative(demand, Volatile.Read(ref ivfBucketForecast)))
                 return;
             using var db = Open();
             using var interrupt = algorithmStop.Token.UnsafeRegister(
@@ -174,15 +196,25 @@ internal sealed partial class Store
             using var cardinality = Sql(db, "SELECT count(*) FROM vectors");
             var size = (long)cardinality.ExecuteScalar()!;
             if (size < 256)
+            {
+                DeferIvfSampling();
                 return;
+            }
             // Bound vector dimensions × samples × centroids even on a large index.
             const long trainingBudget = 256L * 1024 * 1024;
             var bucketLimit = Math.Min(MaxBuckets, (int)Math.Sqrt(trainingBudget / (4L * embeddingDimensions)));
             var buckets = Math.Clamp((int)Math.Sqrt(size), 2, bucketLimit);
+            Volatile.Write(ref ivfBucketForecast, buckets);
+            if (!CanPrepareAlternative(demand, buckets))
+                return;
             var sample = Math.Min(size, Math.Min(64L * buckets,
                 Math.Min(16L * 1024 * 1024 / (4L * embeddingDimensions), trainingBudget / (embeddingDimensions * (long)buckets))));
             if (sample < 4L * buckets)
+            {
+                DeferIvfSampling();
                 return;
+            }
+            DeferIvfSampling();
             using (var temp = Sql(db, "PRAGMA temp_store=MEMORY; CREATE TEMP TABLE vec1_sample(v BLOB NOT NULL)"))
                 temp.ExecuteNonQuery();
             using (var collect = Sql(db, """
@@ -192,14 +224,14 @@ internal sealed partial class Store
                 """, null, ("$sample", sample)))
                 if (collect.ExecuteNonQuery() < 4 * buckets)
                     return;
-            if (algorithmsStopping)
+            if (!CanPrepareAlternative(demand, buckets, Stopwatch.GetTimestamp() - started))
                 return;
             // This SELECT only reads temp storage, so training does not hold a WAL snapshot.
             var options = FormattableString.Invariant($$"""{"nbucket":{{buckets}},"distance":"cos","quantizer":"none","nthread":1}""");
             using var train = Sql(db, "SELECT vec1_train(v,$options) FROM temp.vec1_sample", null, ("$options", options));
             if (train.ExecuteScalar() is byte[] model && !algorithmsStopping)
             {
-                Volatile.Write(ref preparedIvf, new(model, buckets, size));
+                Volatile.Write(ref preparedIvf, new(model, buckets, size, demand, Stopwatch.GetTimestamp() - started));
                 trace?.Count("ivf_training_vectors", sample);
                 trace?.Complete();
             }
@@ -208,35 +240,45 @@ internal sealed partial class Store
         {
             if (algorithmsStopping)
                 return;
+            DeferIvfSampling();
             trace?.Complete("calibration_unavailable");
             Console.Error.WriteLine($"mvec: preparing optional IVF: {ex.Message}");
         }
     }
 
-    private bool PublishPreparedIvf()
+    private void DeferIvfSampling() => Volatile.Write(ref nextIvfSample, Stopwatch.GetTimestamp() + 30L * Stopwatch.Frequency);
+
+    public void PublishPreparedIvf()
     {
-        if (ivfAvailable || Interlocked.Exchange(ref preparedIvf, null) is not { } candidate)
-            return false;
-        using var size = Sql(writer, "SELECT count(*) FROM vectors");
-        var live = (long)size.ExecuteScalar()!;
-        // A radically changed corpus will receive a new bounded sample instead of an obsolete model.
-        if (live < candidate.Size / 2 || live > 2 * candidate.Size)
-            return false;
+        if (Volatile.Read(ref preparedIvf) is not { } candidate
+            || !CanPrepareAlternative(candidate.Demand, candidate.Buckets, candidate.Preparation)
+            || !ReferenceEquals(Interlocked.CompareExchange(ref preparedIvf, null, candidate), candidate))
+            return;
+        using var trace = TelemetryTrace.Start("ivf_publication");
         try
         {
+            using var size = Sql(writer, "SELECT count(*) FROM vectors");
+            var live = (long)size.ExecuteScalar()!;
+            // A radically changed corpus will receive a new bounded sample instead of an obsolete model.
+            if (live < candidate.Size / 2 || live > 2 * candidate.Size)
+            {
+                trace?.Complete("stale_sample");
+                return;
+            }
             using var tx = writer.BeginTransaction();
             using var rebuild = Sql(writer, "INSERT INTO vectors(cmd,arg) VALUES('rebuild',$model)", tx, ("$model", candidate.Model));
             rebuild.ExecuteNonQuery();
             SetMeta("mode", "ann", tx);
             CommitIndex(tx);
             PublishIvfLayout();
+            trace?.Count("ivf_live_vectors", live);
+            trace?.Complete();
             Console.Error.WriteLine($"mvec: published calibrated IVF candidate ({live} live vectors; {candidate.Buckets} buckets)");
-            return true;
         }
         catch (SqliteException ex)
         {
+            trace?.Complete("publication_unavailable");
             Console.Error.WriteLine($"mvec: publishing optional IVF: {ex.Message}");
-            return false;
         }
     }
 
@@ -263,5 +305,6 @@ internal sealed partial class Store
         algorithmStop.Dispose();
     }
 
-    private sealed record PreparedIvf(byte[] Model, int Buckets, long Size);
+    private readonly record struct LayoutDemand(int Count, bool IncludeText);
+    private sealed record PreparedIvf(byte[] Model, int Buckets, long Size, LayoutDemand Demand, long Preparation);
 }

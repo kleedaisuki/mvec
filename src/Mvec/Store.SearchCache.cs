@@ -86,14 +86,13 @@ internal sealed partial class Store
         try
         {
             trace?.Count("search_rank_executions", 1);
-            var revision = automaticAlgorithm ? Volatile.Read(ref indexRevision) : 0;
             var started = automaticAlgorithm ? Stopwatch.GetTimestamp() : 0;
-            var result = SearchWithReader(slot, key.Vector, key.Count, key.Plan, key.IncludeText, trace, automaticStorage,
+            var (result, fallback, revision) = SearchWithReader(slot, key.Vector, key.Count, key.Plan, key.IncludeText, trace, automaticStorage,
                 storageQueueTicks);
             if (ranking is not null)
                 PublishRanking(key, ranking, result);
             if (automaticAlgorithm)
-                ObserveAlgorithm(key, revision, Stopwatch.GetTimestamp() - started, storageQueueTicks, result);
+                ObserveAlgorithm(key, revision, Stopwatch.GetTimestamp() - started, storageQueueTicks, result, fallback);
             return result;
         }
         catch (Exception ex) when (ranking is not null)
@@ -123,7 +122,8 @@ internal sealed partial class Store
         finally { trace?.Phase("sqlite_shared", started); }
     }
 
-    private SearchReply SearchWithReader(int slot, byte[] vector, int k, SearchPlan plan, bool includeText,
+    private (SearchReply Reply, RankFallback Fallback, long Revision) SearchWithReader(int slot, byte[] vector, int k, SearchPlan plan,
+        bool includeText,
         TelemetryTrace? trace, bool automaticStorage, long storageQueueTicks)
     {
         if (slot != 0)
@@ -136,13 +136,13 @@ internal sealed partial class Store
         lock (readGate)
             return Rank(reader);
 
-        SearchReply Rank(SqliteConnection db)
+        (SearchReply, RankFallback, long) Rank(SqliteConnection db)
         {
-            var read = BeginStorageRead(slot, db, automaticStorage, storageQueueTicks, plan.Name, trace);
-            var result = SearchSnapshot(db, vector, k, plan, includeText, out var graphTicks, trace,
+            var read = BeginStorageRead(slot, db, automaticStorage, storageQueueTicks, plan, trace);
+            var result = SearchSnapshot(db, vector, k, plan, includeText, out var graphTicks, out var fallback, out var revision, trace,
                 measureGraph: automaticStorage);
             FinishStorageRead(read, result, graphTicks);
-            return result;
+            return (result, fallback, revision);
         }
     }
 

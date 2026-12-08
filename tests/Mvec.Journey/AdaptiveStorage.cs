@@ -11,8 +11,10 @@ internal sealed partial class Journey
         const string blocked = "STORAGE_HELD The newest document must wait on the writer.";
         Write(root, file, cold);
         var project = new Project(root);
-        await using var daemon = await StartDaemonAsync(root);
+        var directory = Path.Join(project.State, "trace");
+        await using var daemon = await StartTracedDaemonAsync();
         Check(ChunkAt(await ReadAsync("auto"), file) == cold, "automatic storage waits for startup reconciliation");
+        await CheckQuickEditAsync();
 
         await using (var probe = Hold("STORAGE_SAMPLE"))
         {
@@ -42,18 +44,63 @@ internal sealed partial class Journey
                 "warm storage auto serves the committed snapshot during measured writer pressure");
 
             await Task.Delay(1_600);
-            var agedAutomatic = ReadAsync("auto");
+            var agedAutomatic = await ReadAsync("auto").WaitAsync(TimeSpan.FromSeconds(1));
             var snapshot = await ReadAsync("snapshot").WaitAsync(TimeSpan.FromSeconds(1));
-            Check(ChunkAt(snapshot, file) == measured && !agedAutomatic.IsCompleted && !fresh.IsCompleted,
-                "automatic lag is bounded while an explicit snapshot still uses committed data");
-            hold.Release();
-            Check(ChunkAt(await agedAutomatic, file) == blocked,
-                "automatic storage returns to fresh after publication falls behind");
+            Check(ChunkAt(agedAutomatic, file) == measured && ChunkAt(snapshot, file) == measured && !fresh.IsCompleted,
+                "an overdue automatic freshness attempt falls back while explicit fresh waits");
         }
         finally { hold.Release(); }
         Check(ChunkAt(await fresh, file) == blocked, "explicit fresh always waits for the current edit");
+        Check(ChunkAt(await ReadAsync("auto"), file) == blocked, "auto sees the completed refresh after falling back");
         await CheckSupersededAgeAsync();
+
+        var expired = Directory.GetFiles(directory, "*.jsonl").SelectMany(ReadTrace).Select(Parse)
+            .Where(item => Text(item, "event") == "daemon" && item.TryGetProperty("counts", out var counts)
+                && counts.TryGetProperty("storage_fresh_deadline_expired", out var expiry) && expiry.GetInt64() == 1)
+            .ToArray();
+        Check(expired.Count(item => item.GetProperty("counts").TryGetProperty("storage_pending_age_at_snapshot_us", out var age)
+            && age.GetInt64() >= 1_500_000) >= 2
+            && expired.All(item => Text(item, "storage_policy") == "snapshot"
+            && Count(item.GetProperty("counts"), "storage_refresh_budget_us") is > 0 and <= 18_000
+            && Count(item.GetProperty("phases_us"), "storage_fresh_attempt") > 0),
+            "expired deadlines and age survive a superseding edit without extending the automatic wait budget");
         await AdaptiveReaderAdmissionAsync(Path.Join(Path.GetDirectoryName(root)!, "lanes"));
+
+        async Task<DaemonProcess> StartTracedDaemonAsync()
+        {
+            traceProject = root;
+            traceDirectory = directory;
+            try { return await StartDaemonAsync(root); }
+            finally
+            {
+                traceProject = null;
+                traceDirectory = null;
+            }
+        }
+
+        static IEnumerable<string> ReadTrace(string path)
+        {
+            using var stream = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            using var reader = new StreamReader(stream);
+            while (reader.ReadLine() is { } line)
+                yield return line;
+        }
+
+        async Task CheckQuickEditAsync()
+        {
+            for (var attempt = 0; attempt < 4; attempt++)
+            {
+                Write(root, file, "A short alternate text leaves the first embedding in history.");
+                await WaitAsync(root, "alternate storage edit observed", HasPending);
+                await ReadAsync("fresh");
+                Write(root, file, cold);
+                await WaitAsync(root, "cached storage edit observed", HasPending);
+                if (ChunkAt(await ReadAsync("auto"), file) == cold)
+                    return;
+                await ReadAsync("fresh");
+            }
+            throw new InvalidOperationException("automatic storage should wait for a quick cached edit");
+        }
 
         async Task<System.Text.Json.JsonElement> ReadAsync(string consistency, int request = -1)
         {
@@ -81,12 +128,12 @@ internal sealed partial class Journey
                 var newRead = ReadAsync("fresh");
                 oldGate.Release();
                 await newGate.Arrived.Task.WaitAsync(TimeSpan.FromSeconds(10));
-                var automatic = ReadAsync("auto");
-                await Task.Delay(100);
-                Check(!automatic.IsCompleted, "superseded retries preserve oldest unpublished work across passes");
+                var automatic = await ReadAsync("auto").WaitAsync(TimeSpan.FromSeconds(1));
+                Check(ChunkAt(automatic, file) == blocked && !newRead.IsCompleted,
+                    "the automatic deadline leaves the superseding refresh active");
                 newGate.Release();
-                Check(ChunkAt(await newRead, file) == final && ChunkAt(await automatic, file) == final,
-                    "both waiting reads observe the replacement version");
+                Check(ChunkAt(await newRead, file) == final && ChunkAt(await ReadAsync("auto"), file) == final,
+                    "the retained refresh publishes the replacement version for fresh and subsequent automatic reads");
             }
             finally
             {

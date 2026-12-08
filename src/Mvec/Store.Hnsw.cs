@@ -1,9 +1,9 @@
 using System.Buffers;
 using System.Buffers.Binary;
 using System.Diagnostics;
+using System.Numerics;
 using System.Security.Cryptography;
 using System.Text;
-using System.Text.Json;
 using Microsoft.Data.Sqlite;
 
 namespace Mvec;
@@ -11,6 +11,9 @@ namespace Mvec;
 internal sealed partial class Store
 {
     private const int HnswMaxCandidates = 4096;
+    private const int HnswMaxOverlayIds = 4096;
+    private const int CandidatePairBytes = sizeof(long) + sizeof(float);
+    private const string RankRevisionKey = "rank_revision";
     private const long MaxHnswDeltaBytes = 64 * 1024 * 1024;
     private readonly string hnswCheckpoint;
     private HnswMaintenance? hnsw;
@@ -31,31 +34,53 @@ internal sealed partial class Store
 
     private bool HnswReady(long revision) => Volatile.Read(ref hnsw)?.Revision == revision;
     private long HnswGeneration => Volatile.Read(ref hnsw)?.Generation ?? 0;
+    private bool HnswPreparationInProgress => Volatile.Read(ref hnsw)?.Preparing == true;
 
     private void CommitIndex(SqliteTransaction tx, HashSet<long>? activated = null, HashSet<long>? previous = null,
         bool batchHnsw = false)
     {
-        // The odd sequence marks the interval in which neither a graph nor a cached
-        // result can be paired with the latest database transaction.
-        var odd = Interlocked.Increment(ref indexRevision);
         var index = Volatile.Read(ref hnsw);
         HnswChange[]? changes = null;
+        if (index is not null)
+        {
+            try { changes = CollectHnswChanges(tx, activated, previous, batchHnsw); }
+            catch (SqliteException) { } // Rebuild the derivative instead of preventing the database commit.
+        }
+
+        // The WAL snapshot, not the time at which COMMIT returns, determines
+        // which delta a reader can use. Publish the immutable delta before commit.
+        var odd = Interlocked.Increment(ref indexRevision);
+        var next = odd + 1;
         try
         {
-            if (index is not null)
+            SetMeta(RankRevisionKey, next.ToString(System.Globalization.CultureInfo.InvariantCulture), tx);
+            index?.Stage(next, changes);
+            if (batchHnsw || activated is not null || previous is not null)
+                MarkAlgorithmWrite();
+            tx.Commit();
+            if (Volatile.Read(ref hnsw) is { } current)
             {
-                try { changes = CollectHnswChanges(tx, activated, previous, batchHnsw); }
-                catch (SqliteException) { } // Rebuild the derivative instead of preventing the database commit.
+                if (current != index)
+                    current.Stage(next, null);
+                current.Published(next);
             }
-            try { tx.Commit(); }
-            catch
-            {
-                index?.Post(odd + 1, []);
-                throw;
-            }
-            index?.Post(odd + 1, changes);
         }
+        catch { index?.Aborted(next); throw; }
         finally { Interlocked.Increment(ref indexRevision); }
+    }
+
+    private readonly record struct RankView(long Revision, bool Trained);
+    private readonly record struct OverlayView(long Floor, long Target, Dictionary<long, byte[]?>? Changes);
+
+    private static RankView ReadRankView(SqliteConnection db, SqliteTransaction? tx = null)
+    {
+        using var snapshot = Sql(db, """
+            SELECT COALESCE(CAST((SELECT value FROM metadata WHERE key='rank_revision') AS INTEGER), 0),
+                   (SELECT value FROM metadata WHERE key='mode') IS 'ann'
+            """, tx);
+        using var rows = snapshot.ExecuteReader();
+        rows.Read();
+        return new(rows.GetInt64(0), rows.GetBoolean(1));
     }
 
     private HnswChange[]? CollectHnswChanges(SqliteTransaction tx, HashSet<long>? activated, HashSet<long>? previous,
@@ -93,17 +118,13 @@ internal sealed partial class Store
         return changes.ToArray();
     }
 
-    private SearchReply? TrySearchHnsw(SqliteConnection db, SqliteTransaction tx, long revision,
-        byte[] vector, int k, bool includeText, int effort, ref long graphTicks, bool measureGraph, TelemetryTrace? trace)
+    private SearchReply? TrySearchHnsw(HnswMaintenance index, SqliteConnection db, SqliteTransaction tx, long revision,
+        byte[] vector, int k, bool includeText, int effort, ref bool leased, ref long graphTicks, bool measureGraph,
+        TelemetryTrace? trace)
     {
-        var index = Volatile.Read(ref hnsw);
-        if (index?.Revision != revision)
-            return null;
-
-        const string nearest = """
-            WITH nearest AS MATERIALIZED (
-                SELECT json_extract(value,'$[0]') AS rowid,json_extract(value,'$[1]') AS d
-                FROM json_each($neighbors)
+        const string ranked = """
+            WITH nearest AS (
+                SELECT id AS rowid, distance AS d FROM mvec_candidate_pairs($neighbors)
             ),
             ranked AS (
                 SELECT c.path,n.rowid,c.start_offset,c.end_offset,c.start_line,c.end_line,n.d,
@@ -125,18 +146,30 @@ internal sealed partial class Store
             SELECT path,'',start_offset,end_offset,start_line,end_line,d
             FROM ranked WHERE rank=1 ORDER BY d,path LIMIT $k
             """;
-        using var cmd = Sql(db, nearest + (includeText ? selection : locations), tx, ("$neighbors", ""), ("$k", k));
+        using var cmd = Sql(db, ranked + (includeText ? selection : locations), tx,
+            ("$neighbors", Array.Empty<byte>()), ("$k", k));
         var budget = Math.Min(HnswMaxCandidates, Math.Max(32, k * 4));
-        var json = new ArrayBufferWriter<byte>();
         var hits = new List<SearchHit>(k);
-        var ids = ArrayPool<long>.Shared.Rent(HnswMaxCandidates);
-        var distances = ArrayPool<float>.Shared.Rent(HnswMaxCandidates);
+        Span<long> ids = stackalloc long[budget];
+        Span<float> distances = stackalloc float[budget];
+        Span<GraphCandidate> head = stackalloc GraphCandidate[budget];
+        long[]? moreIds = null;
+        float[]? moreDistances = null;
         try
         {
             while (true)
             {
+                if (!leased && !(leased = index.EnterRead()))
+                    return null;
+                if (!index.TryGetOverlay(revision, out var overlay))
+                {
+                    trace?.Count("hnsw_overlay_uncovered", 1);
+                    return null;
+                }
                 var graphStart = measureGraph || trace is not null ? Stopwatch.GetTimestamp() : 0;
-                var count = index.Search(revision, vector, ids.AsSpan(0, budget), distances.AsSpan(0, budget), effort);
+                var count = index.Search(vector, ids[..budget], distances[..budget], effort);
+                index.ExitRead();
+                leased = false;
                 if (measureGraph)
                     graphTicks += Stopwatch.GetTimestamp() - graphStart;
                 trace?.Phase("hnsw_graph", graphStart);
@@ -145,36 +178,103 @@ internal sealed partial class Store
                 trace?.Count("hnsw_candidate_searches", 1);
                 trace?.Count("hnsw_candidate_count", count);
                 var materializeStart = trace?.Stamp() ?? 0;
-                json.ResetWrittenCount();
-                using (var output = new Utf8JsonWriter(json))
+                var changed = overlay.Changes;
+                var needed = count + (changed?.Count ?? 0);
+                GraphCandidate[]? overflow = null;
+                Span<GraphCandidate> rankedCandidates = needed <= head.Length
+                    ? head : (overflow = ArrayPool<GraphCandidate>.Shared.Rent(needed));
+                try
                 {
-                    output.WriteStartArray();
-                    for (int i = 0; i < count; i++)
+                    var total = 0;
+                    for (var i = 0; i < count; i++)
+                        if (changed is null || !changed.ContainsKey(ids[i]))
+                            rankedCandidates[total++] = new(ids[i], distances[i]);
+                    if (changed is { Count: > 0 })
                     {
-                        output.WriteStartArray();
-                        output.WriteNumberValue(ids[i]);
-                        output.WriteNumberValue(distances[i]);
-                        output.WriteEndArray();
+                        trace?.Count("hnsw_overlay_ids", changed.Count);
+                        var query = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, float>(vector);
+                        var norm = 1 / MathF.Sqrt(Dot(query, query));
+                        foreach (var (id, value) in changed)
+                        {
+                            if (value is null)
+                                continue;
+                            var values = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, float>(value);
+                            var similarity = Dot(query, values) * norm / MathF.Sqrt(Dot(values, values));
+                            rankedCandidates[total++] = new(id, 1 - similarity);
+                        }
+                        rankedCandidates[..total].Sort();
                     }
-                    output.WriteEndArray();
+                    ProjectCandidates(cmd, rankedCandidates[..total], k, hits);
                 }
-                cmd.Parameters[0].Value = Encoding.UTF8.GetString(json.WrittenSpan);
-                hits.Clear();
-                using var rows = cmd.ExecuteReader();
-                while (rows.Read())
-                    hits.Add(new(rows.GetString(0), Math.Clamp(1 - rows.GetDouble(6), -1, 1),
-                        rows.GetString(1), rows.GetInt32(2), rows.GetInt32(3), rows.GetInt32(4), rows.GetInt32(5)));
+                finally { if (overflow is not null) ArrayPool<GraphCandidate>.Shared.Return(overflow); }
                 trace?.Phase("hnsw_materialize", materializeStart);
                 if (hits.Count == k || count < budget || budget == HnswMaxCandidates)
                     return new("hnsw", hits.ToArray());
                 budget = Math.Min(budget * 2, HnswMaxCandidates);
+                if (moreIds is null)
+                {
+                    moreIds = ArrayPool<long>.Shared.Rent(HnswMaxCandidates);
+                    moreDistances = ArrayPool<float>.Shared.Rent(HnswMaxCandidates);
+                    ids = moreIds;
+                    distances = moreDistances;
+                }
             }
         }
         finally
         {
-            ArrayPool<long>.Shared.Return(ids);
-            ArrayPool<float>.Shared.Return(distances);
+            if (moreIds is not null) ArrayPool<long>.Shared.Return(moreIds);
+            if (moreDistances is not null) ArrayPool<float>.Shared.Return(moreDistances);
         }
+    }
+
+    private static void ProjectCandidates(SqliteCommand cmd, ReadOnlySpan<GraphCandidate> candidates, int k,
+        List<SearchHit> hits)
+    {
+        var limit = Math.Min(k, candidates.Length);
+        while (true)
+        {
+            // Distances are ascending; once a prefix has k paths, only ties
+            // can still affect which file or chunk wins at the boundary.
+            while (limit > 0 && limit < candidates.Length &&
+                   candidates[limit - 1].Distance == candidates[limit].Distance)
+                limit++;
+            var packed = new byte[limit * CandidatePairBytes];
+            for (var i = 0; i < limit; i++)
+                WriteCandidate(packed.AsSpan(i * CandidatePairBytes), candidates[i].Id, candidates[i].Distance);
+            cmd.Parameters[0].Value = packed;
+            hits.Clear();
+            using (var rows = cmd.ExecuteReader())
+                while (rows.Read())
+                    hits.Add(new(rows.GetString(0), Math.Clamp(1 - rows.GetDouble(6), -1, 1), rows.GetString(1),
+                        rows.GetInt32(2), rows.GetInt32(3), rows.GetInt32(4), rows.GetInt32(5)));
+            if (hits.Count == k || limit == candidates.Length)
+                return;
+            limit = Math.Min(candidates.Length, 2 * limit);
+        }
+    }
+
+    private static float Dot(ReadOnlySpan<float> a, ReadOnlySpan<float> b)
+    {
+        var sum = Vector<float>.Zero;
+        var width = Vector<float>.Count;
+        var i = 0;
+        for (; i + width <= a.Length; i += width)
+            sum += new Vector<float>(a.Slice(i, width)) * new Vector<float>(b.Slice(i, width));
+        var result = Vector.Sum(sum);
+        for (; i < a.Length; i++)
+            result += a[i] * b[i];
+        return result;
+    }
+
+    private readonly record struct GraphCandidate(long Id, float Distance) : IComparable<GraphCandidate>
+    {
+        public int CompareTo(GraphCandidate other) => Distance.CompareTo(other.Distance);
+    }
+
+    private static void WriteCandidate(Span<byte> destination, long id, float distance)
+    {
+        BinaryPrimitives.WriteInt64LittleEndian(destination, id);
+        BinaryPrimitives.WriteSingleLittleEndian(destination[sizeof(long)..], distance);
     }
 
     private readonly record struct HnswChange(long Id, byte[]? Vector);
@@ -187,10 +287,16 @@ internal sealed partial class Store
         private readonly ReaderWriterLockSlim published = new();
         private readonly CancellationTokenSource stop = new();
         private readonly Queue<GraphUpdate> updates = new();
+        private long committedThrough = Volatile.Read(ref store.indexRevision) & ~1L;
+        private long lastRead;
+        private long readGap = Stopwatch.Frequency / 250;
+        private int pendingIds;
         private long resetAfter = -1;
         private long changeBytes;
+        private OverlayView overlay;
         private HnswGraph? graph;
         private long revision = -1;
+        private long workingRevision = -1;
         private long generation;
         private int growth;
         private int liveCount;
@@ -201,6 +307,7 @@ internal sealed partial class Store
 
         public long Revision => Volatile.Read(ref revision);
         public long Generation => Volatile.Read(ref generation);
+        public bool Preparing { get { lock (pending) return worker is not null; } }
 
         public void Ensure()
         {
@@ -209,32 +316,118 @@ internal sealed partial class Store
             lock (pending) Schedule();
         }
 
-        public void Post(long committed, HnswChange[]? delta)
+        public void Stage(long revision, HnswChange[]? delta)
         {
             var bytes = delta?.Sum(c => 32L + (c.Vector?.Length ?? 0)) ?? 0;
             lock (pending)
             {
                 if (delta is null || updates.Count == MaxPendingBatches || changeBytes + bytes > MaxHnswDeltaBytes)
                 {
-                    resetAfter = committed;
+                    resetAfter = revision;
                     updates.Clear();
                     changeBytes = 0;
+                    pendingIds = 0;
                 }
                 else
                 {
-                    updates.Enqueue(new GraphUpdate(committed, delta, bytes));
+                    updates.Enqueue(new GraphUpdate(revision, delta, bytes));
                     changeBytes += bytes;
+                    pendingIds += delta.Length;
                 }
+            }
+        }
+
+        public void Published(long revision)
+        {
+            lock (pending)
+            {
+                committedThrough = revision;
                 Schedule();
             }
         }
 
-        public int Search(long expected, byte[] vector, Span<long> ids, Span<float> distances, int effort)
+        public void Aborted(long revision)
         {
-            if (Revision != expected || !published.TryEnterReadLock(0))
-                return -1;
-            try { return Revision == expected && graph is not null ? graph.Search(vector, ids, distances, effort) : -1; }
-            finally { published.ExitReadLock(); }
+            lock (pending)
+            {
+                resetAfter = revision;
+                updates.Clear();
+                changeBytes = 0;
+                pendingIds = 0;
+            }
+        }
+
+        public bool EnterRead()
+        {
+            if (Revision < 0)
+                return false;
+            // Once a graph is published, a short mutation lease is cheaper
+            // than scanning the corpus. Cold construction never holds this lock.
+            published.EnterReadLock();
+            if (graph is not null)
+            {
+                var now = Stopwatch.GetTimestamp();
+                var prior = Interlocked.Exchange(ref lastRead, now);
+                var gap = now - prior;
+                if (prior != 0 && gap > 0 && gap < Stopwatch.Frequency / 25)
+                {
+                    var average = Volatile.Read(ref readGap);
+                    Volatile.Write(ref readGap, average + (gap - average) / 8);
+                }
+                return true;
+            }
+            published.ExitReadLock();
+            return false;
+        }
+
+        public void ExitRead() => published.ExitReadLock();
+
+        public int Search(byte[] vector, Span<long> ids, Span<float> distances, int effort) =>
+            graph?.Search(vector, ids, distances, effort) ?? -1;
+
+        // The graph is leased by the caller. A partial batch may have touched any
+        // of its IDs; mask the entire batch and score its live rows in the SQL view.
+        public bool TryGetOverlay(long target, out OverlayView result)
+        {
+            result = default;
+            var floor = Revision;
+            if (graph is null || target < workingRevision)
+                return false;
+            if (target == floor)
+                return true;
+
+            lock (pending)
+            {
+                if (resetAfter > floor && resetAfter <= target)
+                    return false;
+                if (overlay.Floor == floor && overlay.Target == target)
+                {
+                    result = overlay;
+                    return true;
+                }
+                Dictionary<long, byte[]?>? changed = null;
+                var next = floor + 2;
+                foreach (var update in updates)
+                {
+                    if (update.Revision <= floor)
+                        continue;
+                    if (update.Revision != next || update.Revision > target)
+                        return false;
+                    foreach (var item in update.Changes)
+                    {
+                        (changed ??= [])[item.Id] = item.Vector;
+                        if (changed.Count > HnswMaxOverlayIds)
+                            return false;
+                    }
+                    if (update.Revision == target)
+                    {
+                        result = overlay = new(floor, target, changed);
+                        return true;
+                    }
+                    next += 2;
+                }
+            }
+            return false;
         }
 
         private void Schedule()
@@ -243,7 +436,7 @@ internal sealed partial class Store
                 worker = Task.Run(Run);
         }
 
-        private void Run()
+        private async Task Run()
         {
             try
             {
@@ -252,22 +445,43 @@ internal sealed partial class Store
                     stop.Token.ThrowIfCancellationRequested();
                     var current = Revision;
                     GraphUpdate? next = null;
+                    long delay = 0;
                     lock (pending)
                     {
                         while (updates.TryPeek(out var old) && old.Revision <= current)
-                            changeBytes -= updates.Dequeue().Bytes;
-                        if (current >= resetAfter && current >= 0)
                         {
-                            if (!updates.TryDequeue(out next))
+                            changeBytes -= updates.Dequeue().Bytes;
+                            pendingIds -= old.Changes.Length;
+                        }
+                        if (current >= 0 && (current >= resetAfter || resetAfter > committedThrough))
+                        {
+                            if (updates.TryPeek(out var ready) && ready.Revision <= committedThrough)
+                            {
+                                next = ready;
+                                // Keep serving scored deltas across a read burst.
+                                // Larger backlogs use the incremental worker immediately.
+                                if (pendingIds < HnswMaxOverlayIds / 2)
+                                {
+                                    var grace = Math.Clamp(4 * Volatile.Read(ref readGap), Stopwatch.Frequency / 500,
+                                        Stopwatch.Frequency / 60);
+                                    delay = Volatile.Read(ref lastRead) + grace - Stopwatch.GetTimestamp();
+                                }
+                            }
+                            else
                             {
                                 worker = null;
                                 return;
                             }
-                            changeBytes -= next.Bytes;
                         }
                     }
                     if (next is { } update && update.Revision == current + 2)
                     {
+                        if (delay > 0)
+                        {
+                            await Task.Delay(TimeSpan.FromMilliseconds(Math.Max(1, delay * (1000.0 / Stopwatch.Frequency))),
+                                stop.Token);
+                            continue;
+                        }
                         Apply(update);
                         continue;
                     }
@@ -301,33 +515,56 @@ internal sealed partial class Store
                     worker = null;
                     updates.Clear();
                     changeBytes = 0;
+                    pendingIds = 0;
                 }
             }
         }
 
         private void Apply(GraphUpdate update)
         {
-            published.EnterWriteLock();
-            try
+            var position = 0;
+            while (position < update.Changes.Length)
             {
-                Volatile.Write(ref revision, -1);
-                foreach (var item in update.Changes)
+                published.EnterWriteLock();
+                try
                 {
-                    stop.Token.ThrowIfCancellationRequested();
-                    if (item.Vector is { } vector)
+                    workingRevision = update.Revision;
+                    // Slice a large insertion batch so an interactive reader can
+                    // traverse the graph and score still-staged IDs between slices.
+                    var end = Stopwatch.GetTimestamp() + Stopwatch.Frequency / 4_000;
+                    do
                     {
-                        if (graph!.Add(item.Id, vector))
+                        stop.Token.ThrowIfCancellationRequested();
+                        var item = update.Changes[position++];
+                        if (item.Vector is { } vector)
                         {
-                            liveCount++;
+                            if (graph!.Add(item.Id, vector))
+                            {
+                                liveCount++;
+                                growth++;
+                            }
+                        }
+                        else if (graph!.Delete(item.Id))
+                        {
+                            liveCount--;
                             growth++;
                         }
                     }
-                    else if (graph!.Delete(item.Id))
-                    {
-                        liveCount--;
-                        growth++;
-                    }
+                    while (position < update.Changes.Length && Stopwatch.GetTimestamp() < end);
                 }
+                finally { published.ExitWriteLock(); }
+                // Register as a writer only after readers waiting on this
+                // slice have acquired their leases; otherwise writer priority
+                // turns a sequence of short mutations into one long barrier.
+                var readers = new SpinWait();
+                while (published.WaitingReadCount != 0 && !stop.IsCancellationRequested)
+                    readers.SpinOnce();
+            }
+
+            published.EnterWriteLock();
+            try
+            {
+                workingRevision = update.Revision;
                 if (growth >= Math.Max(128, baselineSize / 8))
                 {
                     growth = 0;
@@ -369,44 +606,33 @@ internal sealed partial class Store
         private HnswSnapshot ReadSnapshot(bool captureVectors, CancellationToken ct)
         {
             using var db = store.Open();
-            for (var attempt = 0; attempt < 32; attempt++)
-            {
-                ct.ThrowIfCancellationRequested();
-                var before = Volatile.Read(ref store.indexRevision);
-                if ((before & 1) != 0)
-                {
-                    Thread.Sleep(2);
-                    continue;
-                }
-                using var tx = db.BeginTransaction(deferred: true);
-                using var size = Sql(db, "SELECT count(*) FROM vectors", tx);
-                var count = (long)size.ExecuteScalar()!;
-                if (before != Volatile.Read(ref store.indexRevision))
-                    continue;
-                if (count == 0)
-                    throw new IOException("HNSW will build after embeddings are committed.");
-                using var cmd = Sql(db, """
-                    SELECT e.id,e.vector FROM embeddings e
-                    WHERE EXISTS (SELECT 1 FROM chunks c WHERE c.embedding=e.id)
-                    ORDER BY e.id
-                    """, tx);
-                using var signature = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-                signature.AppendData(Encoding.UTF8.GetBytes(Meta(db, "space", tx) ?? ""));
-                using var rows = cmd.ExecuteReader();
-                if (!rows.Read())
-                    throw new IOException("HNSW snapshot contains no live embeddings.");
-                var width = (int)rows.GetBytes(1, 0, null, 0, 0);
-                var capacity = Capacity(width);
-                if (count > capacity)
-                    throw new IOException($"HNSW cannot hold {count} vectors in the available memory budget (capacity {capacity}).");
-                var ready = captureVectors ? new HnswChange[(int)count] : null;
-                var actual = DigestVectors(rows, width, signature, ready, ct);
-                if (actual != count)
-                    throw new IOException("HNSW snapshot membership differs from the active vector index.");
-                return new(ready, width / sizeof(float), (int)count, capacity, before,
-                    Convert.ToHexString(signature.GetHashAndReset()));
-            }
-            throw new IOException("HNSW could not acquire a stable index revision for its snapshot.");
+            ct.ThrowIfCancellationRequested();
+            using var tx = db.BeginTransaction(deferred: true);
+            var before = ReadRankView(db, tx).Revision;
+            using var size = Sql(db, "SELECT count(*) FROM vectors", tx);
+            var count = (long)size.ExecuteScalar()!;
+            if (count == 0)
+                throw new IOException("HNSW will build after embeddings are committed.");
+            using var cmd = Sql(db, """
+                SELECT e.id,e.vector FROM embeddings e
+                WHERE EXISTS (SELECT 1 FROM chunks c WHERE c.embedding=e.id)
+                ORDER BY e.id
+                """, tx);
+            using var signature = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            signature.AppendData(Encoding.UTF8.GetBytes(Meta(db, "space", tx) ?? ""));
+            using var rows = cmd.ExecuteReader();
+            if (!rows.Read())
+                throw new IOException("HNSW snapshot contains no live embeddings.");
+            var width = (int)rows.GetBytes(1, 0, null, 0, 0);
+            var capacity = Capacity(width);
+            if (count > capacity)
+                throw new IOException($"HNSW cannot hold {count} vectors in the available memory budget (capacity {capacity}).");
+            var ready = captureVectors ? new HnswChange[(int)count] : null;
+            var actual = DigestVectors(rows, width, signature, ready, ct);
+            if (actual != count)
+                throw new IOException("HNSW snapshot membership differs from the active vector index.");
+            return new(ready, width / sizeof(float), (int)count, capacity, before,
+                Convert.ToHexString(signature.GetHashAndReset()));
         }
 
         private static int DigestVectors(SqliteDataReader rows, int width, IncrementalHash signature,
@@ -517,11 +743,13 @@ internal sealed partial class Store
 
         private void SetGraph(HnswGraph? next, long at, int points = 0)
         {
+            HnswGraph? retired;
             published.EnterWriteLock();
             try
             {
-                graph?.Dispose();
+                retired = graph;
                 graph = next;
+                workingRevision = at;
                 liveCount = baselineSize = points;
                 growth = 0;
                 if (next is not null)
@@ -529,6 +757,7 @@ internal sealed partial class Store
                 Volatile.Write(ref revision, at);
             }
             finally { published.ExitWriteLock(); }
+            retired?.Dispose();
         }
 
         public void Dispose()

@@ -8,85 +8,123 @@ internal sealed partial class Indexer
     private static readonly TimeSpan SnapshotBatchWindow = TimeSpan.FromMilliseconds(12);
     private RefreshPass? running;
     private RefreshPass? queued;
+    private Task? worker;
+    private bool stopping;
     private readonly AdaptiveFreshness adaptiveFreshness = new();
 
     public Task<string?> RefreshAsync(CancellationToken ct, bool snapshot, TelemetryTrace? request) =>
         RefreshAsync(ct, snapshot ? "snapshot" : "fresh", request);
 
-    public Task<string?> RefreshAsync(CancellationToken ct, string consistency, TelemetryTrace? request)
+    public Task<string?> RefreshAsync(CancellationToken ct, string consistency, TelemetryTrace? request,
+        CancellationToken caller = default)
     {
         lock (gate)
         {
-            var detached = consistency switch
-            {
-                "snapshot" => lastScan.HasValue,
-                "auto" => ChooseStorageSnapshot(request),
-                _ => false,
-            };
-            // A physical rewrite of committed vectors does not change file visibility.
-            var maintenanceOnly = lastScan.HasValue
-                && (running is { MaintenanceOnly: true } || queued is { MaintenanceOnly: true } || store.HasAlgorithmMaintenance)
-                && (running?.MaintenanceOnly ?? true)
-                && (queued?.MaintenanceOnly ?? true)
-                && pending.Count == 0 && !ScanDue();
-            var target = RequestPass(train: true, detached && !maintenanceOnly, ct, request);
+            var budget = consistency == "auto" ? ChooseStorageWait(request) : null;
+            var detached = budget == TimeSpan.Zero || (consistency == "snapshot" && lastScan.HasValue);
+            var target = RequestPass(train: true, detached, ct, request);
             if (request is not null)
             {
                 request.RefreshId = target?.Trace?.RefreshId;
-                request.StoragePolicy = detached ? "snapshot" : "fresh";
+                request.StoragePolicy = "fresh";
                 if (detached)
-                    request.Count("search_snapshot", 1);
+                    ReportSnapshot(request, automatic: budget is not null);
             }
-            return detached || maintenanceOnly ? Clean : target?.Completion.Task ?? Clean;
+
+            if (detached || target is null)
+                return Clean;
+            var completion = target.Completion.Task;
+            return budget is { } wait ? TryFreshAsync(completion, wait, request, caller) : completion;
         }
     }
 
-    private bool ChooseStorageSnapshot(TelemetryTrace? request)
+    private TimeSpan? ChooseStorageWait(TelemetryTrace? request)
     {
         var now = Stopwatch.GetTimestamp();
-        var oldest = OldestWork(pendingSince, running?.WorkSince ?? queued?.QueuedAt ?? 0);
+        return adaptiveFreshness.WaitBudget(now, lastScan.HasValue, ActiveRefresh(), QueuedRefresh(now), request);
+    }
+
+    private AdaptiveFreshness.Work ActiveRefresh() => running is { } pass
+        ? new(pass.WorkSince, pass.Reconcile, pass.Paths.Count, pass.Started) : default;
+
+    private AdaptiveFreshness.Work QueuedRefresh(long now)
+    {
         var scanDue = ScanDue();
-        if (oldest == 0 && scanDue)
-            oldest = now;
-        return adaptiveFreshness.SelectSnapshot(now, lastScan.HasValue, oldest, pending.Count,
-            scanDue || running?.Reconcile == true, running?.Started ?? 0, queued is not null || pending.Count != 0, request);
+        var since = pendingSince != 0 ? pendingSince : queued?.QueuedAt ?? (scanDue ? now : 0);
+        return new(since, scanDue, pending.Count);
+    }
+
+    private async Task<string?> TryFreshAsync(Task<string?> completion, TimeSpan budget, TelemetryTrace? request,
+        CancellationToken caller)
+    {
+        var started = request?.Stamp() ?? 0;
+        try { return await completion.WaitAsync(budget, caller); }
+        catch (TimeoutException)
+        {
+            if (completion.IsCompleted)
+                return await completion;
+            if (request is not null)
+            {
+                request.Count("storage_fresh_deadline_expired", 1);
+                lock (gate) ReportSnapshot(request, automatic: true);
+            }
+            return null;
+        }
+        finally { request?.Phase("storage_fresh_attempt", started); }
+    }
+
+    private void ReportSnapshot(TelemetryTrace request, bool automatic)
+    {
+        request.StoragePolicy = "snapshot";
+        request.Count("search_snapshot", 1);
+        if (!automatic)
+            return;
+        var now = Stopwatch.GetTimestamp();
+        var since = OldestWork(ActiveRefresh().Since, QueuedRefresh(now).Since);
+        if (since != 0)
+            request.Count("storage_pending_age_at_snapshot_us", Stopwatch.GetElapsedTime(since, now).Ticks / 10);
     }
 
     private static long OldestWork(long left, long right) =>
         left == 0 ? right : right == 0 ? left : Math.Min(left, right);
 
-    public Task<string?> StopAsync(bool flush, CancellationToken ct, TelemetryTrace? trace = null)
+    public async Task<string?> StopAsync(bool flush, CancellationToken ct, TelemetryTrace? trace = null)
     {
         watcher.EnableRaisingEvents = false;
+        Task? drain;
+        RefreshPass? target;
         lock (gate)
         {
-            var target = flush ? RequestPass(train: false, detached: false, ct, trace) : queued ?? running;
+            stopping = true;
+            target = flush ? RequestPass(train: false, detached: false, ct, trace) : queued ?? running;
             queued?.Expedite();
+            drain = worker;
             if (trace is not null)
                 trace.RefreshId = target?.Trace?.RefreshId;
-            return target?.Completion.Task ?? Clean;
         }
+        // A writer that already started an atomic layout rewrite still owns the store.
+        if (drain is not null)
+            await drain;
+        return target is null ? null : await target.Completion.Task;
     }
 
     // Only search and shutdown arm the worker. Watcher events merely accumulate
     // in the set that the next admitted pass will take.
     private RefreshPass? RequestPass(bool train, bool detached, CancellationToken ct, TelemetryTrace? request)
     {
-        if (queued is null)
+        if (queued is null && (HasPendingDocuments() || (!train && running is not null)))
         {
-            var dataWork = ScanDue() || pending.Count != 0;
-            if (dataWork || (train ? store.HasAlgorithmMaintenance && running?.MaintenanceOnly != true : running is not null))
-            {
-                var trace = TelemetryTrace.Start("refresh", train ? "search" : "shutdown", request?.Client, request?.RequestId);
-                queued = new RefreshPass(train, detached, trace) { MaintenanceOnly = !dataWork };
-                if (running is null)
-                    _ = Task.Run(() => RunPassesAsync(ct), CancellationToken.None);
-            }
+            var trace = TelemetryTrace.Start("refresh", train ? "search" : "shutdown", request?.Client, request?.RequestId);
+            queued = new RefreshPass(train, detached, trace);
         }
         if (!detached)
             queued?.Expedite();
+        if (worker is null && (queued is not null || (!stopping && store.HasAlgorithmMaintenance)))
+            worker = Task.Run(() => RunPassesAsync(ct), CancellationToken.None);
         return queued ?? running;
     }
+
+    private bool HasPendingDocuments() => pending.Count != 0 || ScanDue();
 
     private bool ScanDue() => needsScan ||
         (running?.Reconcile != true && lastScan is { } time && Stopwatch.GetElapsedTime(time) >= reconcileInterval);
@@ -95,9 +133,24 @@ internal sealed partial class Indexer
     {
         while (true)
         {
-            RefreshPass pass;
+            RefreshPass? pass;
             lock (gate)
-                pass = queued!;
+            {
+                pass = queued;
+                if (pass is null && (stopping || ct.IsCancellationRequested || !store.HasAlgorithmMaintenance || HasPendingDocuments()))
+                {
+                    worker = null;
+                    return;
+                }
+            }
+
+            // Only admit the physical job when observed document work has drained.
+            // It uses the same writer, but carries no freshness barrier or edit age.
+            if (pass is null)
+            {
+                store.PublishPreparedIvf();
+                continue;
+            }
 
             if (pass.Batch is { Task.IsCompleted: false } batch &&
                 (SnapshotBatchWindow - Stopwatch.GetElapsedTime(pass.QueuedAt)) is { Ticks: > 0 } delay)
@@ -118,7 +171,6 @@ internal sealed partial class Indexer
                 pass.Paths = pending;
                 pending = new(StringComparer.Ordinal);
                 pendingSince = 0;
-                pass.MaintenanceOnly = !pass.Reconcile && pass.Paths.Count == 0;
                 error = null;
             }
 
@@ -131,8 +183,6 @@ internal sealed partial class Indexer
                     lastScan = now;
                 running = null;
                 pass.Completion.SetResult(failure);
-                if (queued is null)
-                    return;
             }
         }
     }
@@ -147,7 +197,7 @@ internal sealed partial class Indexer
             trace?.Count("paths_queued", pass.Paths.Count);
             trace?.Count("reconcile_passes", scan ? 1 : 0);
             ct.ThrowIfCancellationRequested();
-            if (!pass.MaintenanceOnly)
+            if (scan || pass.Paths.Count != 0)
             {
                 var discovery = new FileDiscovery(project, config, (path, ex) => Report(path, ex));
                 var files = scan ? Reconcile(discovery, trace, ct) : ProcessEvents(discovery, pass.Paths.Keys, trace, ct);
@@ -192,7 +242,6 @@ internal sealed partial class Indexer
         public long Started;
         public long WorkSince;
         public bool Reconcile;
-        public bool MaintenanceOnly;
         public Dictionary<string, long> Paths = null!;
 
         public void Expedite() => Batch?.TrySetResult();

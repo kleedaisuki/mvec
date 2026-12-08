@@ -12912,6 +12912,8 @@ static void vec1ListFree(void *pCtx){
   }
 }
 
+#include "mvec_candidate_pairs.h"
+
 static int initExtension(
   sqlite3 *db, 
   char **pzErr,
@@ -13031,6 +13033,10 @@ static int initExtension(
     );
   }
 
+  if( rc==SQLITE_OK ){
+    rc = sqlite3_create_module(db, "mvec_candidate_pairs", &mvecPairsModule, 0);
+  }
+
   /* Create the scalar functions */
   for(ii=0; rc==SQLITE_OK && ii<size_of_array(aFunc); ii++){
     rc = sqlite3_create_function(
@@ -13052,6 +13058,7 @@ static int initExtension(
   if( rc!=SQLITE_OK ){
     sqlite3_create_module(db, "vec1", 0, 0);
     sqlite3_create_module(db, "vec1cat", 0, 0);
+    sqlite3_create_module(db, "mvec_candidate_pairs", 0, 0);
 
     for(ii=0; ii<size_of_array(aFunc); ii++){
       const char *z = aFunc[ii].zName;

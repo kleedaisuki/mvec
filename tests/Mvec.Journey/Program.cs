@@ -60,6 +60,7 @@ internal sealed partial class Journey(string executable, string scratch)
             await AdaptiveStorageAsync(Path.Join(working, "storage"));
             await AdaptiveAlgorithmAsync(Path.Join(working, "algorithm"));
             await HnswAsync(Path.Join(working, "hnsw"));
+            await HnswOverlayAsync(Path.Join(working, "graph-overlay"));
             await DenseSnapshotsAsync(Path.Join(working, "dense"));
             await MixedAgentsAsync(Path.Join(working, "mixed"));
             await SnapshotRetirementAsync(Path.Join(working, "retire"));

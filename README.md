@@ -116,7 +116,7 @@ out of version control.
 | | `query_cache_entries`, `query_cache_bytes`, `query_cache_seconds` | Query vector cache limits per daemon: 128 entries, 2 MiB of payload, and five minutes per entry by default. Zero entries sends each query to the provider; a zero byte or time limit retains only in-flight sharing. |
 | `search` | `mode`, `train_min_vectors` | `exact` (default), Vec1 IVF `ann`, `hnsw`, or algorithm `auto`. The response reports the algorithm actually used. |
 | | `probe`, `candidates`, `hnsw_ef` | IVF probe fraction, raw candidate multiplier, and HNSW search effort. Algorithm auto chooses its own operating point. |
-| | `consistency` | `fresh` (default) waits for pending indexing; `snapshot` reads committed rows after initialization; storage `auto` chooses the wait and read-side resource policy. |
+| | `consistency` | `fresh` (default) waits for pending indexing; `snapshot` reads committed rows after initialization; storage `auto` gives likely updates a short deadline and manages read-side resources. |
 | | `top_k` | Default result count across clients, 10. Clients can request 1–100 results explicitly. |
 | | `reader_parallelism` | Simultaneous SQLite ranking reader limit for fixed storage policies, 1–32. The default 0 selects up to four readers within the process CPU allocation. Storage auto treats the setting as a starting hint and adjusts to observed queue and service costs. |
 | | `overlap_query` | Start a query embedding while documents are refreshed (default true). Set false to send the query only after a successful refresh. |
