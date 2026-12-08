@@ -62,8 +62,14 @@ internal sealed partial class Journey
             using var wrongVerb = await client.GetAsync("/search");
             Check(wrongVerb.StatusCode == HttpStatusCode.MethodNotAllowed && wrongVerb.Content.Headers.Allow.Contains("POST"),
                 "HTTP documents the allowed search verb");
-            using var largeRequest = await client.PostAsJsonAsync("/search", new { query = new string('x', 132 * 1024) });
-            Check(largeRequest.StatusCode == HttpStatusCode.RequestEntityTooLarge, "HTTP caps oversized JSON requests");
+            using var largeRequest = new HttpRequestMessage(HttpMethod.Post, "/search")
+            {
+                Content = new StringContent(JsonSerializer.Serialize(new { query = new string('x', 132 * 1024) }),
+                    Encoding.UTF8, "application/json")
+            };
+            largeRequest.Headers.ExpectContinue = true;
+            using var tooLarge = await client.SendAsync(largeRequest);
+            Check(tooLarge.StatusCode == HttpStatusCode.RequestEntityTooLarge, "HTTP caps oversized JSON requests");
         }
         finally { Environment.SetEnvironmentVariable(key, old); }
     }
