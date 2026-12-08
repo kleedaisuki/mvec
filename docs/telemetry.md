@@ -39,6 +39,22 @@ Process time before application code starts is measured by an external benchmark
 | `refresh` | One index update, triggered by search or shutdown. Measures queued time (including any `snapshot_batch` wait), staging, document embedding, file-version verification, SQLite writes, cache trimming and the optional ANN training check. Counts include queued and examined paths, committed file revisions, and document batches/inputs. A single-file delta reports inspected and changed chunk rows plus actual vector activation and pruning counts; set-based splices report `chunk_delta_batches`. |
 | `startup`, `shutdown` | Per-daemon lifecycle work. Startup splits configuration, opening SQLite, starting the watcher, and setting up the IPC listener. Shutdown records the final flush and its outcome. |
 
+Successful searches record the effective `search_algorithm`. The
+`storage_policy` field identifies the wait behavior applied at admission;
+`storage_tier` identifies the resource tier for auto storage, whether
+requested directly or set as the workspace default. Compare these separately
+from `query_origin` and `search_cache_hit` when attributing an observed speedup.
+HNSW records `hnsw_graph` for native traversal and `hnsw_materialize` for
+packing candidates and projecting them to files in SQLite. Both are part
+of the outer `sqlite_search` phase. `hnsw_ef` records the effort of the graph
+execution; compare it with `search_algorithm` if the request fell back.
+For storage auto, `storage_reader_limit` and `storage_readers_active`
+describe the current reader admission, and `storage_mmap_bytes` records the
+effective mapping window for the leased SQLite connection.
+Detached `algorithm_calibration` records compare file ranking on one
+committed view: `recall_files_matched`, `recall_files_expected`,
+`recall_files_returned`, and the evaluated HNSW or IVF effort.
+
 Join a `client` to one or more `daemon` records by `request_id`. Join the
 daemon triggers and waiters to **one** `refresh` by `refresh_id`, as with
 [linked spans](https://opentelemetry.io/docs/specs/otel/trace/data-model/#span-link)

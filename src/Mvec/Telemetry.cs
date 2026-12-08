@@ -27,6 +27,9 @@ internal sealed class TelemetryTrace : IDisposable
     public string? Method { get; }
     public string? Client { get; }
     public string? QueryOrigin { get; set; }
+    public string? SearchAlgorithm { get; set; }
+    public string? StoragePolicy { get; set; }
+    public int? StorageTier { get; set; }
     public static bool Enabled => !string.IsNullOrEmpty(DirectoryPath) && !Volatile.Read(ref sinkFailed);
 
     private TelemetryTrace(string kind, string? method, string? client, string? requestId)
@@ -92,7 +95,7 @@ internal sealed class TelemetryTrace : IDisposable
             disposed = true;
         }
         Write(new(1, kind, Environment.ProcessId, startedAt, RequestId, RefreshId, Method, Client, outcome,
-            Microseconds(started), phases, counts, QueryOrigin));
+            Microseconds(started), phases, counts, QueryOrigin, SearchAlgorithm, StoragePolicy, StorageTier));
     }
 
     private static long Microseconds(long from) => Stopwatch.GetElapsedTime(from).Ticks / 10;
@@ -160,7 +163,10 @@ internal sealed record TelemetryEvent(
     long DurationUs,
     Dictionary<string, long>? PhasesUs,
     Dictionary<string, long>? Counts,
-    string? QueryOrigin);
+    string? QueryOrigin,
+    string? SearchAlgorithm,
+    string? StoragePolicy,
+    int? StorageTier);
 
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.SnakeCaseLower,
     DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]

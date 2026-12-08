@@ -29,6 +29,7 @@ requests. Requests do not include a project ID; the endpoint selects the project
 {"method":"search","query":"Where is native IR lowering implemented?","top_k":10}
 {"method":"search","query":"Where is native IR lowering implemented?","mode":"exact"}
 {"method":"search","query":"Where is native IR lowering implemented?","consistency":"snapshot"}
+{"method":"search","query":"Where is native IR lowering implemented?","mode":"auto","consistency":"auto"}
 {"method":"status"}
 ```
 
@@ -56,6 +57,11 @@ commits. A detached refresh failure is visible in status and telemetry;
 snapshot search can continue reading committed data. Both modes use the same
 ranking rules and result schema. A missing consistency uses
 `[search].consistency`, which defaults to `fresh`.
+With `consistency:"auto"`, the daemon chooses a wait policy and reader
+resource tier using its observed workload. Explicit freshness settings keep
+their established semantics. The independent `mode` field accepts `exact`,
+`ann`, `hnsw`, or `auto`; omitted values use the project's algorithm
+policy. The response reports the effective algorithm, not the word `auto`.
 
 ```json
 {
@@ -91,11 +97,14 @@ distinct paths. An untrained ANN project returns exact hits and reports
 
 ## Status
 
-Status reports `files`, `chunks`, active `vectors`, current `mode`, the
+Status reports `files`, `chunks`, active `vectors`, the on-disk Vec1
+layout as `mode` (`exact` or `ann`), and the
 native `vec1` build information, `initial_scan_complete`, `busy`,
 `pending_paths` and `last_error` when present. `busy` reports a queued or active update;
 `pending_paths` counts paths waiting to be processed. An initial or recovery
-scan can still be due with zero pending paths. Status leaves index work pending.
+scan can still be due with zero pending paths. Status leaves index work
+pending. Search replies instead report the actual algorithm used for that
+request, which can differ from the Vec1 layout.
 
 MCP uses newline-delimited JSON-RPC stdio with the `2025-11-25` initialize
 handshake and accepts the earlier wire-compatible revisions. Tool calls forward

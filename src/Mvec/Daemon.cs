@@ -133,12 +133,12 @@ internal static class Daemon
         {
             var k = request.TopK ?? config.Search.TopK;
             var consistency = request.Consistency ?? config.Search.Consistency;
-            if (k is < 1 or > 100 || request.Mode is not (null or "exact" or "ann")
-                || consistency is not ("fresh" or "snapshot")
+            if (k is < 1 or > 100 || (request.Mode is not null && !SearchPolicies.IsAlgorithm(request.Mode))
+                || !SearchPolicies.IsStorage(consistency)
                 || string.IsNullOrWhiteSpace(request.Query) || request.Query.Length > 16000)
-                return Reply.Fail("invalid_request", "search requires a query of 1–16000 characters, top_k of 1–100, mode exact or ann, and consistency fresh or snapshot.");
+                return Reply.Fail("invalid_request", "search requires a query of 1–16000 characters, top_k of 1–100, mode exact, ann, hnsw or auto, and consistency fresh, snapshot or auto.");
             var started = trace?.Stamp() ?? 0;
-            var refresh = indexer.RefreshAsync(indexing.Token, consistency == "snapshot", trace);
+            var refresh = indexer.RefreshAsync(indexing.Token, consistency, trace);
             var concurrentQuery = config.Search.OverlapQuery && !refresh.IsCompleted
                 ? QueryAsync(request.Query, trace, token).AsTask()
                 : null;
@@ -166,13 +166,17 @@ internal static class Daemon
                 };
             }
             started = trace?.Stamp() ?? 0;
+            var automaticStorage = consistency == "auto" || config.Search.Consistency == "auto";
             SearchReply result;
             try
             {
                 result = await store.SearchAsync(query.Vector, k, request.Mode, includeText: request.LocationsOnly != true,
-                    cacheable: config.Embedding.QueryCacheEntries > 0, trace: trace, ct: token);
+                    cacheable: config.Embedding.QueryCacheEntries > 0, trace: trace, ct: token,
+                    automaticStorage: automaticStorage);
             }
             finally { trace?.Phase("sqlite_search", started); }
+            if (trace is not null)
+                trace.SearchAlgorithm = result.Mode;
             trace?.Count("hits", result.Hits.Length);
             return Reply.From(result, Wire.Default.SearchReply);
         }

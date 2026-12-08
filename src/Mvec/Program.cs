@@ -172,7 +172,7 @@ internal static partial class Program
           init                  Write .mvec/config.toml
           serve                 Run the project's daemon in the foreground
           status                Show daemon and index status
-          search QUERY          Search files [--top-k N] [--mode exact|ann] [--consistency fresh|snapshot]
+          search QUERY          Search files [--top-k N] [--mode exact|ann|hnsw|auto] [--consistency fresh|snapshot|auto]
           read PATH:START[-END] Print the current file's inclusive line range
           read PATH START [END] Same, with the path and lines as separate arguments
           mcp                   Serve MCP over stdio, forwarding to the daemon

@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.ExceptionServices;
 
 namespace Mvec;
@@ -16,7 +17,8 @@ internal sealed partial class Indexer : IDisposable
     private readonly int groupSize;
     private readonly Lock gate = new();
     private readonly TimeSpan reconcileInterval;
-    private HashSet<string> pending = new(StringComparer.Ordinal);
+    private Dictionary<string, long> pending = new(StringComparer.Ordinal);
+    private long pendingSince;
     private bool needsScan = true;
     private long? lastScan;
     private volatile string? error;
@@ -86,20 +88,46 @@ internal sealed partial class Indexer : IDisposable
         {
             // A pass must take both sides of one observed move together.
             if (from is not null)
-                pending.Add(from);
+                TrackPath(from);
             if (to is not null)
-                pending.Add(to);
+                TrackPath(to);
         }
     }
 
     private void Queue(string path)
     {
-        lock (gate) pending.Add(path);
+        lock (gate) TrackPath(path);
+    }
+
+    private void TrackPath(string path, long observed = 0)
+    {
+        if (observed == 0)
+            observed = Stopwatch.GetTimestamp();
+        ref var queuedAt = ref System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrAddDefault(pending,
+            path, out _);
+        queuedAt = OldestWork(queuedAt, observed);
+        pendingSince = OldestWork(pendingSince, queuedAt);
+    }
+
+    private void RetryPath(string path)
+    {
+        lock (gate)
+        {
+            long observed = 0;
+            if (running is { } pass && !pass.Paths.TryGetValue(path, out observed))
+                observed = pass.WorkSince;
+            TrackPath(path, observed);
+        }
     }
 
     private void Scan()
     {
-        lock (gate) needsScan = true;
+        lock (gate)
+        {
+            needsScan = true;
+            if (pendingSince == 0)
+                pendingSince = Stopwatch.GetTimestamp();
+        }
     }
 
     private IEnumerable<PendingFile> Reconcile(FileDiscovery discovery, TelemetryTrace? trace, CancellationToken ct)
@@ -133,7 +161,7 @@ internal sealed partial class Indexer : IDisposable
         catch (DirectoryNotFoundException) { return null; }
     }
 
-    private IEnumerable<PendingFile> ProcessEvents(FileDiscovery discovery, HashSet<string> paths, TelemetryTrace? trace,
+    private IEnumerable<PendingFile> ProcessEvents(FileDiscovery discovery, Dictionary<string, long>.KeyCollection paths, TelemetryTrace? trace,
         CancellationToken ct)
     {
         var visited = paths.Count > 1 ? new HashSet<string>(StringComparer.Ordinal) : null;
@@ -188,7 +216,7 @@ internal sealed partial class Indexer : IDisposable
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             Report(path, ex);
-            Queue(path);
+            RetryPath(path);
             return null;
         }
         finally { trace?.Phase("stage", start); }
@@ -353,7 +381,7 @@ internal sealed partial class Indexer : IDisposable
             Report(file.Path, ex);
         }
         finally { trace?.Phase("verify_file", start); }
-        Queue(file.Path);
+        RetryPath(file.Path);
         return false;
     }
 

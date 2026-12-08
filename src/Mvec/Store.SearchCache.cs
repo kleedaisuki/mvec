@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Numerics;
 using Microsoft.Data.Sqlite;
 
@@ -9,26 +10,24 @@ internal sealed partial class Store
     private SearchResults? searchResults;
     private readonly Dictionary<(long Revision, SearchKey Query), Ranking> rankings = new();
 
-    private void CommitIndex(SqliteTransaction tx)
-    {
-        // The serialized index writer makes the revision odd around commit.
-        // WAL readers can still run, but cannot reuse or cache that snapshot.
-        Interlocked.Increment(ref indexRevision);
-        try { tx.Commit(); }
-        finally { Interlocked.Increment(ref indexRevision); }
-    }
-
     private readonly Lock resultGate = new();
     private readonly SqliteConnection?[] queryReaders;
     private readonly SemaphoreSlim querySlots;
+    private readonly int fixedReaderLimit;
+    private readonly int automaticReaderLimit;
     private readonly Lock poolGate = new();
-    private uint leasedSlots;
+    private ulong leasedSlots;
 
     public async ValueTask<SearchReply> SearchAsync(byte[] vector, int k, string? requestedMode,
-        bool includeText, bool cacheable, TelemetryTrace? trace, CancellationToken ct)
+        bool includeText, bool cacheable, TelemetryTrace? trace, CancellationToken ct, bool automaticStorage = false)
     {
         ct.ThrowIfCancellationRequested();
-        var key = new SearchKey(vector, k, requestedMode == "exact", includeText);
+        DescribeStorageTier(automaticStorage, trace);
+        var policy = requestedMode ?? search.Mode;
+        var automaticAlgorithm = policy == "auto";
+        var plan = ChoosePlan(policy, k, includeText);
+        var generation = plan.Algorithm == SearchAlgorithm.Hnsw ? HnswGeneration : 0;
+        var key = new SearchKey(vector, k, plan, includeText, generation);
         var job = cacheable ? LookupSearch(key, register: false) : default;
         if (job.Result is { } firstHit)
         {
@@ -39,7 +38,14 @@ internal sealed partial class Store
             return await ShareRankingAsync(running, trace, ct);
 
         var queued = trace?.Stamp() ?? 0;
-        await querySlots.WaitAsync(ct);
+        var observeQueue = automaticStorage || automaticAlgorithm;
+        var storageQueued = observeQueue ? Stopwatch.GetTimestamp() : 0;
+        var adaptiveAdmission = automaticStorage ? GetAdaptiveReaders() : null;
+        if (adaptiveAdmission is not null)
+            await adaptiveAdmission.EnterAsync(ct);
+        else
+            await querySlots.WaitAsync(ct);
+        var storageQueueTicks = observeQueue ? Stopwatch.GetTimestamp() - storageQueued : 0;
         trace?.Phase("sqlite_queue", queued);
         try
         {
@@ -51,28 +57,43 @@ internal sealed partial class Store
                 return hit;
             }
             if (job.Shared is null)
-                return ExecuteRanking(key, job.Owner, trace);
+                return ExecuteRanking(key, job.Owner, trace, automaticAlgorithm, automaticStorage, storageQueueTicks);
         }
-        finally { querySlots.Release(); }
+        finally
+        {
+            if (adaptiveAdmission is not null)
+                adaptiveAdmission.Leave();
+            else
+            {
+                querySlots.Release();
+                Volatile.Read(ref adaptiveReaders)?.FixedLaneReleased();
+            }
+        }
 
         return await ShareRankingAsync(job.Shared, trace, ct);
     }
 
-    private SearchReply ExecuteRanking(SearchKey key, Ranking? ranking, TelemetryTrace? trace)
+    private SearchReply ExecuteRanking(SearchKey key, Ranking? ranking, TelemetryTrace? trace,
+        bool automaticAlgorithm, bool automaticStorage, long storageQueueTicks)
     {
         int slot;
         lock (poolGate)
         {
             slot = BitOperations.TrailingZeroCount(~leasedSlots);
-            leasedSlots |= 1U << slot;
+            leasedSlots |= 1UL << slot;
         }
 
         try
         {
             trace?.Count("search_rank_executions", 1);
-            var result = SearchWithReader(slot, key.Vector, key.Count, key.Exact ? "exact" : null, key.IncludeText);
+            var revision = automaticAlgorithm ? Volatile.Read(ref indexRevision) : 0;
+            var started = automaticAlgorithm ? Stopwatch.GetTimestamp() : 0;
+            var result = SearchWithReader(slot, key.Vector, key.Count, key.Plan, key.IncludeText, trace, automaticStorage,
+                storageQueueTicks);
             if (ranking is not null)
                 PublishRanking(key, ranking, result);
+            if (automaticAlgorithm)
+                ObserveAlgorithm(key, revision, Stopwatch.GetTimestamp() - started, storageQueueTicks, result);
             return result;
         }
         catch (Exception ex) when (ranking is not null)
@@ -89,7 +110,7 @@ internal sealed partial class Store
         finally
         {
             lock (poolGate)
-                leasedSlots &= ~(1U << slot);
+                leasedSlots &= ~(1UL << slot);
         }
     }
 
@@ -102,17 +123,27 @@ internal sealed partial class Store
         finally { trace?.Phase("sqlite_shared", started); }
     }
 
-    private SearchReply SearchWithReader(int slot, byte[] vector, int k, string? requestedMode, bool includeText)
+    private SearchReply SearchWithReader(int slot, byte[] vector, int k, SearchPlan plan, bool includeText,
+        TelemetryTrace? trace, bool automaticStorage, long storageQueueTicks)
     {
         if (slot != 0)
         {
             var db = queryReaders[slot] ??= OpenQueryReader(overflow: true);
-            return SearchSnapshot(db, vector, k, requestedMode, includeText);
+            return Rank(db);
         }
 
         // Reuse the control connection and existing pager budget on the usual single-query path.
         lock (readGate)
-            return SearchSnapshot(reader, vector, k, requestedMode, includeText);
+            return Rank(reader);
+
+        SearchReply Rank(SqliteConnection db)
+        {
+            var read = BeginStorageRead(slot, db, automaticStorage, storageQueueTicks, plan.Name, trace);
+            var result = SearchSnapshot(db, vector, k, plan, includeText, out var graphTicks, trace,
+                measureGraph: automaticStorage);
+            FinishStorageRead(read, result, graphTicks);
+            return result;
+        }
     }
 
     private SqliteConnection OpenQueryReader(bool overflow)
@@ -125,7 +156,8 @@ internal sealed partial class Store
                 using var configure = Sql(db, "PRAGMA query_only=ON; PRAGMA cache_size=-512;");
                 configure.ExecuteNonQuery();
             }
-            ConfigureQueryMapping(db);
+            if (search.MmapBytes != 0)
+                ApplyMapping(db, search.MmapBytes);
             return db;
         }
         catch
@@ -135,12 +167,10 @@ internal sealed partial class Store
         }
     }
 
-    private void ConfigureQueryMapping(SqliteConnection db)
+    private static int ApplyMapping(SqliteConnection db, int bytes)
     {
-        if (search.MmapBytes == 0)
-            return;
-        using var configure = Sql(db, FormattableString.Invariant($"PRAGMA mmap_size={search.MmapBytes}"));
-        configure.ExecuteScalar();
+        using var configure = Sql(db, FormattableString.Invariant($"PRAGMA mmap_size={bytes}"));
+        return configure.ExecuteScalar() is long applied ? (int)Math.Min(applied, int.MaxValue) : 0;
     }
 
     private SearchJob LookupSearch(SearchKey key, bool register)
@@ -169,7 +199,7 @@ internal sealed partial class Store
     {
         lock (resultGate)
         {
-            if (ranking.Revision == Volatile.Read(ref indexRevision))
+            if (ranking.Revision == Volatile.Read(ref indexRevision) && key.Plan.Name == result.Mode)
             {
                 var cache = searchResults ??= new();
                 if (cache.Find(ranking.Revision, key) is null)
@@ -182,6 +212,7 @@ internal sealed partial class Store
 
     private void DisposeQueryReaders()
     {
+        DisposeAdaptiveReaders();
         foreach (var db in queryReaders)
             db?.Dispose();
         querySlots.Dispose();
@@ -189,7 +220,7 @@ internal sealed partial class Store
 
     // The embedding cache shares the same immutable vector reference on a
     // repeated query. Entries do not compare or hash every float in the vector.
-    private readonly record struct SearchKey(byte[] Vector, int Count, bool Exact, bool IncludeText);
+    private readonly record struct SearchKey(byte[] Vector, int Count, SearchPlan Plan, bool IncludeText, long Generation);
     private readonly record struct SearchJob(SearchReply? Result, Ranking? Owner, Task<SearchReply>? Shared);
 
     private sealed class Ranking(long revision)

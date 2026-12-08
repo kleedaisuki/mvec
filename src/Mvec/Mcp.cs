@@ -11,7 +11,7 @@ internal static class Mcp
     private const int MaxToolCalls = 8;
     // The stdio transport requires one physical line per JSON-RPC response.
     private const string Tools = """{"tools":["""
-        + """{"name":"mvec_search","description":"Find project files by semantic relevance.","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"top_k":{"type":"integer","minimum":1,"maximum":100},"mode":{"enum":["exact","ann"]},"consistency":{"enum":["fresh","snapshot"],"description":"Fresh waits for the pending index update (default). Snapshot searches the latest committed index without waiting after initialization; use for exploration while files are changing."}},"required":["query"]}},"""
+        + """{"name":"mvec_search","description":"Find project files by semantic relevance.","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"top_k":{"type":"integer","minimum":1,"maximum":100},"mode":{"enum":["exact","ann","hnsw","auto"],"description":"Choose the retrieval algorithm or let mvec plan it."},"consistency":{"enum":["fresh","snapshot","auto"],"description":"Fresh waits for pending indexing; snapshot reads committed data without waiting after initialization; auto selects the storage policy at runtime."}},"required":["query"]}},"""
         + """{"name":"mvec_status","description":"Get the project indexing status.","inputSchema":{"type":"object","properties":{}}}]}""";
 
     public static async Task RunAsync(Project project, bool compact, CancellationToken ct)

@@ -94,7 +94,7 @@ internal sealed partial class Store
             Remove(old[prior++]);
 
         ApplyDeltaMembership(tx, activated, previous, trace);
-        CommitIndex(tx);
+        CommitIndex(tx, activated, previous);
         historyDirty |= previous.Count != 0;
         trace?.Count("chunk_rows_inspected", old.Count);
         trace?.Count("chunk_rows_changed", changes);

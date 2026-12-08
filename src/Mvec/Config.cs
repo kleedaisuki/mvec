@@ -33,10 +33,10 @@ internal sealed class Config
                 !(e.Dimensions is 256 or 512 or 1024 or 2048 && e.IsVoyage4(e.Model) && e.IsVoyage4(e.QueryModel)))))
             throw new InvalidDataException("Distinct [embedding].query_model is supported only within the Voyage 4 space.");
         var s = config.Search;
-        if (s.Mode is not ("exact" or "ann") || s.Consistency is not ("fresh" or "snapshot") || s.TrainMinVectors is < 16 or > 100_000
+        if (!SearchPolicies.IsAlgorithm(s.Mode) || !SearchPolicies.IsStorage(s.Consistency) || s.TrainMinVectors is < 16 or > 100_000
             || !(s.Probe > 0 && s.Probe <= 1) || s.Candidates is < 1 or > 32 || s.MmapBytes is < 0 or > 268_435_456
-            || s.TopK is < 1 or > 100 || s.ReaderParallelism is < 0 or > 32)
-            throw new InvalidDataException("Invalid [search] mode, consistency, top_k, train_min_vectors, probe, candidates, reader_parallelism or mmap_bytes.");
+            || s.TopK is < 1 or > 100 || s.ReaderParallelism is < 0 or > 32 || s.HnswEf is < 16 or > 4096)
+            throw new InvalidDataException("Invalid [search] mode, consistency, top_k, train_min_vectors, probe, candidates, hnsw_ef, reader_parallelism or mmap_bytes.");
         var i = config.Index;
         if (i.ChunkChars is < 128 or > 16000 || i.MaxFileBytes is < 128 or > 134_217_728
             || i.ReconcileSeconds is < 1 or > 86400 || i.RetiredCacheBytes is < 0 or > 1_073_741_824
@@ -66,13 +66,14 @@ internal sealed class Config
         query_cache_seconds = 300
 
         [search]
-        mode = "exact"
-        consistency = "fresh"
+        mode = "exact" # exact, ann, hnsw, auto
+        consistency = "fresh" # fresh, snapshot, auto
         top_k = 10
         reader_parallelism = 0 # Automatic, capped at four readers.
         train_min_vectors = 5000
         probe = 0.10
         candidates = 4
+        hnsw_ef = 128
 
         [index]
         respect_ignore_files = true
@@ -139,6 +140,7 @@ internal sealed class SearchConfig
     [TomlPropertyName("train_min_vectors")] public int TrainMinVectors { get; set; } = 5000;
     [TomlPropertyName("probe")] public double Probe { get; set; } = .10;
     [TomlPropertyName("candidates")] public int Candidates { get; set; } = 4;
+    [TomlPropertyName("hnsw_ef")] public int HnswEf { get; set; } = 128;
     [TomlPropertyName("overlap_query")] public bool OverlapQuery { get; set; } = true;
     [TomlPropertyName("mmap_bytes")] public int MmapBytes { get; set; }
 }

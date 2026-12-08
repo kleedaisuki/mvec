@@ -59,6 +59,9 @@ internal sealed partial class Store
         }
 
         using var apply = Sql(writer, $$"""
+            DELETE FROM mvec_refs;
+            DELETE FROM mvec_old;
+
             INSERT INTO mvec_refs
             SELECT c.path,e.id,c.start_offset,c.end_offset,c.start_line,c.end_line
             FROM mvec_input c LEFT JOIN embeddings e ON e.hash=c.hash;
@@ -95,12 +98,10 @@ internal sealed partial class Store
             WHERE NOT EXISTS (SELECT 1 FROM chunks c WHERE c.embedding=o.embedding);
 
             DELETE FROM mvec_input;
-            DELETE FROM mvec_refs;
             DELETE FROM mvec_files;
-            DELETE FROM mvec_old;
             """, tx, ("$recipe", recipe));
         apply.ExecuteNonQuery();
-        CommitIndex(tx);
+        CommitIndex(tx, batchHnsw: true);
         if (splice)
         {
             batchPositionsReady = true;

@@ -56,6 +56,10 @@ internal sealed partial class Journey(string executable, string scratch)
             await CliNavigationAsync(Path.Join(working, "cli"));
             await DiscoveryAsync(Path.Join(working, "discover"));
             await TestHttpDaemonAsync(Path.Join(working, "http"));
+            await AdaptiveApiAsync(Path.Join(working, "policy"));
+            await AdaptiveStorageAsync(Path.Join(working, "storage"));
+            await AdaptiveAlgorithmAsync(Path.Join(working, "algorithm"));
+            await HnswAsync(Path.Join(working, "hnsw"));
             await DenseSnapshotsAsync(Path.Join(working, "dense"));
             await MixedAgentsAsync(Path.Join(working, "mixed"));
             await SnapshotRetirementAsync(Path.Join(working, "retire"));
@@ -897,9 +901,14 @@ internal sealed partial class Journey(string executable, string scratch)
         await child.StandardInput.WriteLineAsync("""{"jsonrpc":"2.0","method":"notifications/initialized"}""");
         await child.StandardInput.WriteLineAsync("""{"jsonrpc":"2.0","id":0,"method":"tools/list"}""");
         var tools = Parse((await child.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(10)))!)
-            .GetProperty("result").GetProperty("tools").EnumerateArray().Select(tool => Text(tool, "name"));
-        Check(tools.SequenceEqual(["mvec_search", "mvec_status"]),
+            .GetProperty("result").GetProperty("tools");
+        Check(tools.EnumerateArray().Select(tool => Text(tool, "name")).SequenceEqual(["mvec_search", "mvec_status"]),
             "MCP advertises the supported tools in one JSON-RPC line");
+        var search = tools[0].GetProperty("inputSchema").GetProperty("properties");
+        Check(search.GetProperty("mode").GetProperty("enum").EnumerateArray().Select(e => Text(e))
+                .SequenceEqual(["exact", "ann", "hnsw", "auto"])
+            && search.GetProperty("consistency").GetProperty("enum").EnumerateArray().Select(e => Text(e))
+                .SequenceEqual(["fresh", "snapshot", "auto"]), "MCP advertises independent algorithm and storage policies");
         await child.StandardInput.WriteLineAsync(consistency is null
             ? """{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mvec_search","arguments":{"query":"native lowering","top_k":1}}}"""
             : $$$$"""{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mvec_search","arguments":{"query":"native lowering","top_k":1,"consistency":"{{{{consistency}}}}"}}}""");

@@ -9,6 +9,7 @@
     <VecBinary>vec1.so</VecBinary>
     <VecBinary Condition="$([MSBuild]::IsOSPlatform('OSX'))">vec1.dylib</VecBinary>
     <VecBinary Condition="$([MSBuild]::IsOSPlatform('Windows'))">vec1.dll</VecBinary>
+    <HnswBinary>mvec_hnsw$([System.IO.Path]::GetExtension('$(VecBinary)'))</HnswBinary>
   </PropertyGroup>
   <ItemGroup>
     <FrameworkReference Include="Microsoft.AspNetCore.App" />
@@ -17,9 +18,12 @@
     <PackageReference Include="Tomlyn" Version="2.10.1" />
     <Content Include="$(VecBuild)/install/$(VecBinary)" Link="$(VecBinary)"
              CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
-    <VecSource Include="$(VecRoot)/*" />
+    <Content Include="$(VecBuild)/install/$(HnswBinary)" Link="$(HnswBinary)"
+             CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <VecSource Include="$(VecRoot)/*;$(VecRoot)/hnswlib/*" />
   </ItemGroup>
-  <Target Name="BuildVec1" BeforeTargets="PrepareForBuild" Inputs="@(VecSource)" Outputs="$(VecBuild)/install/$(VecBinary)">
+  <Target Name="BuildVec1" BeforeTargets="PrepareForBuild" Inputs="@(VecSource)"
+          Outputs="$(VecBuild)/install/$(VecBinary);$(VecBuild)/install/$(HnswBinary)">
     <Exec Command="cmake -S &quot;$(VecRoot)&quot; -B &quot;$(VecBuild)&quot; -DCMAKE_BUILD_TYPE=Release" />
     <Exec Command="cmake --build &quot;$(VecBuild)&quot; --config Release" />
     <Exec Command="cmake --install &quot;$(VecBuild)&quot; --config Release --prefix &quot;$(VecBuild)/install&quot;" />

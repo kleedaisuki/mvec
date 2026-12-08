@@ -30,15 +30,31 @@ internal sealed partial class Store : IDisposable
         SELECT h.path,e.text,h.start_offset,h.end_offset,h.start_line,h.end_line,h.d
         FROM hits h JOIN embeddings e ON e.id=h.rowid ORDER BY h.d,h.path
         """;
+    private const string LocateAnnHits = RankHits + """
+
+        SELECT path,'',start_offset,end_offset,start_line,end_line,d,(SELECT count(*) FROM nearest)
+        FROM ranked WHERE rank=1 ORDER BY d,path LIMIT $k
+        """;
+    private const string ReadAnnHits = RankHits + """
+        , hits AS MATERIALIZED (
+            SELECT path,rowid,start_offset,end_offset,start_line,end_line,d
+            FROM ranked WHERE rank=1 ORDER BY d,path LIMIT $k
+        )
+        SELECT h.path,e.text,h.start_offset,h.end_offset,h.start_line,h.end_line,h.d,(SELECT count(*) FROM nearest)
+        FROM hits h JOIN embeddings e ON e.id=h.rowid ORDER BY h.d,h.path
+        """;
     private readonly string connection;
     private readonly SqliteConnection writer;
     private readonly object readGate = new();
     private readonly SqliteConnection reader;
     private readonly SearchConfig search;
+    private readonly int embeddingDimensions;
 
     public Store(Project project, Config config)
     {
         var databasePath = Path.Join(project.State, "index.db");
+        hnswCheckpoint = Path.Join(project.State, "hnsw.graph");
+        readerDatabasePath = databasePath;
         var newDatabase = !File.Exists(databasePath);
         connection = new SqliteConnectionStringBuilder
         {
@@ -47,10 +63,13 @@ internal sealed partial class Store : IDisposable
             ForeignKeys = true
         }.ToString();
         search = config.Search;
+        embeddingDimensions = config.Embedding.Dimensions;
         retiredCacheBytes = config.Index.RetiredCacheBytes;
         writer = Open();
         var readers = search.ReaderParallelism == 0 ? Math.Min(4, Environment.ProcessorCount) : search.ReaderParallelism;
-        queryReaders = new SqliteConnection?[readers];
+        fixedReaderLimit = readers;
+        automaticReaderLimit = Math.Min(32, Environment.ProcessorCount);
+        queryReaders = new SqliteConnection?[readers + automaticReaderLimit];
         querySlots = new SemaphoreSlim(readers);
         try
         {
@@ -59,6 +78,7 @@ internal sealed partial class Store : IDisposable
             if (!Equals(wal.ExecuteScalar(), "wal"))
                 throw new InvalidOperationException("The index database requires SQLite WAL mode.");
             Initialize(config);
+            ivfAvailable = Meta(writer, "mode") == "ann";
             reader = OpenQueryReader(overflow: false);
         }
         catch
@@ -115,10 +135,6 @@ internal sealed partial class Store : IDisposable
             clear.ExecuteNonQuery();
             RebuildFlat(tx);
             SetMeta("space", config.Embedding.Space, tx);
-        }
-        else if (search.Mode == "exact" && Meta(writer, "mode", tx) == "ann")
-        {
-            RebuildFlat(tx);
         }
         InitializeEmbeddingHistory(tx);
         tx.Commit();
@@ -259,12 +275,14 @@ internal sealed partial class Store : IDisposable
             prune.ExecuteNonQuery();
         }
         UpdateEmbeddingHistory(tx, activated, previous);
-        CommitIndex(tx);
+        CommitIndex(tx, activated, previous);
         historyDirty |= previous.Count != 0;
     }
 
     public void TrainIfReady()
     {
+        if (PublishPreparedIvf())
+            return;
         if (search.Mode != "ann" || Meta(writer, "mode") == "ann")
             return;
         using var count = Sql(writer, "SELECT count(*) FROM vectors");
@@ -287,44 +305,96 @@ internal sealed partial class Store : IDisposable
         train.ExecuteNonQuery();
         SetMeta("mode", "ann", tx);
         CommitIndex(tx);
+        PublishIvfLayout();
         Console.Error.WriteLine($"mvec: trained Vec1 ANN ({size} live vectors; {buckets} buckets, {sample} training vectors)");
     }
 
-    private SearchReply SearchSnapshot(SqliteConnection db, byte[] vector, int k, string? requestedMode, bool includeText)
+    private SearchReply SearchSnapshot(SqliteConnection db, byte[] vector, int k, SearchPlan plan, bool includeText,
+        out long graphTicks, TelemetryTrace? trace = null, bool measureGraph = false)
     {
+        var revision = Volatile.Read(ref indexRevision);
         using var tx = db.BeginTransaction(deferred: true);
         var trained = Meta(db, "mode", tx) == "ann";
-        var ann = trained && requestedMode != "exact";
+        if (revision != Volatile.Read(ref indexRevision))
+            revision = -1;
+        return RankSnapshot(db, tx, revision, trained, vector, k, plan, includeText, out graphTicks, trace, measureGraph);
+    }
+
+    private SearchReply RankSnapshot(SqliteConnection db, SqliteTransaction tx, long revision, bool trained,
+        byte[] vector, int k, SearchPlan plan, bool includeText, out long graphTicks, TelemetryTrace? trace = null,
+        bool measureGraph = false)
+    {
+        graphTicks = 0;
+        if (plan.Algorithm == SearchAlgorithm.Hnsw && (revision & 1) == 0
+            && TrySearchHnsw(db, tx, revision, vector, k, includeText, plan.Effort, ref graphTicks, measureGraph, trace) is { } graph)
+        {
+            trace?.Count("hnsw_ef", plan.Effort);
+            if (graph.Hits.Length == k)
+                return graph;
+            using var count = Sql(db, "SELECT count(*) FROM files", tx);
+            if (graph.Hits.Length >= (long)count.ExecuteScalar()!)
+                return graph;
+            trace?.Count("hnsw_fallback_exact", 1);
+        }
+
+        var ann = trained && plan.Algorithm == SearchAlgorithm.Ivf;
         var mode = ann ? "ann" : "exact";
-        var budget = ann ? k * search.Candidates : k;
+        var budget = ann ? k * plan.Candidates : k;
         // The unquantized IVF index is exact when searched across all its buckets.
-        var probe = ann && search.Probe < 1 ? search.Probe : MaxBuckets;
-        using var cmd = Sql(db, includeText ? ReadHits : LocateHits, tx,
+        var probe = ann && plan.Probe < 1 ? plan.Probe : MaxBuckets;
+        var sql = ann ? (includeText ? ReadAnnHits : LocateAnnHits) : (includeText ? ReadHits : LocateHits);
+        using var cmd = Sql(db, sql, tx,
             ("$vector", vector), ("$opts", 0), ("$k", k));
         var hits = new List<SearchHit>(k);
         long? available = null;
+        var target = k;
         while (true)
         {
+            trace?.Count("search_attempts", 1);
+            if (ann)
+            {
+                trace?.Count("ivf_candidate_budget", budget);
+                trace?.Count("ivf_probe_basis_points", probe >= 1 ? 10_000 : (long)(10_000 * probe));
+            }
             cmd.Parameters[1].Value = trained
                 ? FormattableString.Invariant($$"""{"K":{{budget}},"nprobe":{{probe}}}""")
                 : budget;
             using var rows = cmd.ExecuteReader();
             hits.Clear();
+            var nearest = 0;
             while (rows.Read())
+            {
                 hits.Add(new(rows.GetString(0), Math.Clamp(1 - rows.GetDouble(6), -1, 1),
                     rows.GetString(1), rows.GetInt32(2), rows.GetInt32(3), rows.GetInt32(4), rows.GetInt32(5)));
+                if (ann && nearest == 0)
+                    nearest = rows.GetInt32(7);
+            }
 
-            if (hits.Count == k || ann || budget == MaxCandidates)
+            if (hits.Count == target)
                 return new(mode, hits.ToArray());
             rows.Close();
             if (available is null)
             {
-                using var count = Sql(db, "SELECT count(*) FROM vectors", tx);
-                available = (long)count.ExecuteScalar()!;
+                using var count = Sql(db, """
+                    SELECT (SELECT count(*) FROM vectors),(SELECT count(*) FROM files)
+                    """, tx);
+                using var counts = count.ExecuteReader();
+                counts.Read();
+                available = Math.Min(counts.GetInt64(0), MaxCandidates);
+                target = (int)Math.Min(target, counts.GetInt64(1));
+                if (hits.Count >= target || available == 0)
+                    return new(mode, hits.ToArray());
             }
-            if (available <= budget)
+
+            if (available > budget && (!ann || nearest == budget))
+            {
+                budget = (int)Math.Min(available.Value, budget * 2L);
+                continue;
+            }
+            if (!ann || probe >= 1)
                 return new(mode, hits.ToArray());
-            budget = (int)Math.Min(Math.Min(available.Value, budget * 2L), MaxCandidates);
+            // Exhausted the selected partitions; extra candidates from those same partitions cannot help.
+            probe = probe < .5 ? 2 * probe : MaxBuckets;
         }
     }
 
@@ -368,6 +438,8 @@ internal sealed partial class Store : IDisposable
 
     public void Dispose()
     {
+        StopAlgorithmMaintenance();
+        Volatile.Read(ref hnsw)?.Dispose();
         DisposeQueryReaders();
         reader.Dispose();
         writer.Dispose();
