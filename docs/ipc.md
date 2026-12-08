@@ -33,6 +33,7 @@ requests. Requests do not include a project ID; the endpoint selects the project
 {"method":"search","query":"Where is native IR lowering implemented?","consistency":"snapshot"}
 {"method":"search","query":"Where is native IR lowering implemented?","mode":"auto","consistency":"auto"}
 {"method":"search_scoped","query":"Where is native IR lowering implemented?","paths":["docs","re:^src/.*\\.cs$"]}
+{"method":"index"}
 {"method":"status"}
 ```
 
@@ -106,6 +107,16 @@ even for a write that preceded the search request. ANN may return fewer files
 than requested if the probed buckets/candidate limit do not contain enough
 distinct paths. An untrained ANN project returns exact hits and reports
 `mode:"exact"`; clients may request exact results from a trained index as well.
+
+## Explicit indexing
+
+`index` queues an explicit reconciliation and waits for that pass independently
+of the search consistency setting. It shares the single writer and the
+existing document embedding cache. It takes no search parameters and reports
+index status after the pass commits. A provider or refresh error returns
+`indexing_failed`, leaving the failed work eligible for a later update. A
+concurrent edit can queue another pass. The command keeps the daemon running
+and has no query embedding or ranking stage. This method is local IPC only.
 
 ## Status
 

@@ -20,8 +20,15 @@ internal static class Ipc
             {
                 trace?.Count("ipc_attempts", 1);
                 var reply = await ExchangeAsync(project, request, trace, ct);
-                if (request.Method == Request.ScopedSearch && reply.Error?.Code == "unknown_method")
-                    return Reply.Fail("unknown_method", "The running daemon does not support path scopes. Restart it with the updated mvec.");
+                if (reply.Error?.Code == "unknown_method")
+                    return request.Method switch
+                    {
+                        Request.ScopedSearch => Reply.Fail("unknown_method",
+                            "The running daemon does not support path scopes. Restart it with the updated mvec."),
+                        Request.Index => Reply.Fail("unknown_method",
+                            "The running daemon does not support explicit indexing. Restart it with the updated mvec."),
+                        _ => reply
+                    };
                 // Only retry an explicit rejection before dispatch, never a lost reply.
                 if (reply.Error?.Code != Reloading || retries == 3)
                     return reply;

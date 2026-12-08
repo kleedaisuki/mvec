@@ -123,11 +123,14 @@ internal sealed partial class Indexer : IDisposable
     private void Scan()
     {
         lock (gate)
-        {
-            needsScan = true;
-            if (pendingSince == 0)
-                pendingSince = Stopwatch.GetTimestamp();
-        }
+            MarkScanDue();
+    }
+
+    private void MarkScanDue()
+    {
+        needsScan = true;
+        if (pendingSince == 0)
+            pendingSince = Stopwatch.GetTimestamp();
     }
 
     private IEnumerable<PendingFile> Reconcile(FileDiscovery discovery, TelemetryTrace? trace, CancellationToken ct)

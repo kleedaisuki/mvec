@@ -6,6 +6,8 @@ internal sealed partial class Indexer
 {
     private static readonly Task<string?> Clean = Task.FromResult<string?>(null);
     private static readonly TimeSpan SnapshotBatchWindow = TimeSpan.FromMilliseconds(12);
+    private enum RefreshTrigger { Search, Index, Shutdown }
+
     private RefreshPass? running;
     private RefreshPass? queued;
     private Task? worker;
@@ -22,7 +24,7 @@ internal sealed partial class Indexer
         {
             var budget = consistency == "auto" ? ChooseStorageWait(request) : null;
             var detached = budget == TimeSpan.Zero || (consistency == "snapshot" && lastScan.HasValue);
-            var target = RequestPass(train: true, detached, ct, request);
+            var target = RequestPass(RefreshTrigger.Search, detached, ct, request);
             if (request is not null)
             {
                 request.RefreshId = target?.Trace?.RefreshId;
@@ -35,6 +37,19 @@ internal sealed partial class Indexer
                 return Clean;
             var completion = target.Completion.Task;
             return budget is { } wait ? TryFreshAsync(completion, wait, request, caller) : completion;
+        }
+    }
+
+    public Task<string?> ReconcileAsync(CancellationToken ct, TelemetryTrace? request)
+    {
+        lock (gate)
+        {
+            // A queued pass can take this scan; a running pass may already have read the edited file.
+            MarkScanDue();
+            var target = RequestPass(RefreshTrigger.Index, detached: false, ct, request)!;
+            if (request is not null)
+                request.RefreshId = target.Trace?.RefreshId;
+            return target.Completion.Task;
         }
     }
 
@@ -96,7 +111,7 @@ internal sealed partial class Indexer
         lock (gate)
         {
             stopping = true;
-            target = flush ? RequestPass(train: false, detached: false, ct, trace) : queued ?? running;
+            target = flush ? RequestPass(RefreshTrigger.Shutdown, detached: false, ct, trace) : queued ?? running;
             queued?.Expedite();
             drain = worker;
             if (trace is not null)
@@ -108,13 +123,20 @@ internal sealed partial class Indexer
         return target is null ? null : await target.Completion.Task;
     }
 
-    // Only search and shutdown arm the worker. Watcher events merely accumulate
+    // Requests and shutdown arm the worker. Watcher events merely accumulate
     // in the set that the next admitted pass will take.
-    private RefreshPass? RequestPass(bool train, bool detached, CancellationToken ct, TelemetryTrace? request)
+    private RefreshPass? RequestPass(RefreshTrigger trigger, bool detached, CancellationToken ct, TelemetryTrace? request)
     {
+        var train = trigger != RefreshTrigger.Shutdown;
         if (queued is null && (HasPendingDocuments() || (!train && running is not null)))
         {
-            var trace = TelemetryTrace.Start("refresh", train ? "search" : "shutdown", request?.Client, request?.RequestId);
+            var method = trigger switch
+            {
+                RefreshTrigger.Index => Request.Index,
+                RefreshTrigger.Shutdown => "shutdown",
+                _ => "search"
+            };
+            var trace = TelemetryTrace.Start("refresh", method, request?.Client, request?.RequestId);
             queued = new RefreshPass(train, detached, trace);
         }
         if (!detached)

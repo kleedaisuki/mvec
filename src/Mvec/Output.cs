@@ -56,6 +56,10 @@ internal sealed partial class Output(TextWriter writer, bool compact, bool color
         switch (method)
         {
             case "search": Search(result.Deserialize(Wire.Default.SearchReply)!); break;
+            case Request.Index:
+                writer.WriteLine(Paint("1;36", "Index update complete"));
+                Status(result.Deserialize(Wire.Default.DaemonStatus)!);
+                break;
             case "status": Status(result.Deserialize(Wire.Default.DaemonStatus)!); break;
         }
     }

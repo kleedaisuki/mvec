@@ -4,7 +4,7 @@
 filesystem events -> pending work
                            |
                            v
-search or graceful exit -> index update -> document embeddings -> SQLite/Vec1
+index, search or graceful exit -> index update -> document embeddings -> SQLite/Vec1
 search: index update + query embedding -> committed SQLite/Vec1 hits
 ```
 
@@ -21,14 +21,18 @@ search: index update + query embedding -> committed SQLite/Vec1 hits
   materializing a path, opening the file, hashing it or requesting an embedding.
   An in-project ignore-rule change invalidates selection and schedules
   reconciliation, including deletion of previously indexed paths now excluded.
-- A valid search triggers an index update if work is due. The state machine
+- A valid search triggers an index update if work is due. An explicit
+  `index` schedules a reconciliation even when the watcher has not observed
+  changes; unchanged files retain their embeddings. It waits for the
+  reconciliation, with no ranked read or query embedding. The state machine
   permits one running pass and one queued successor. A pass takes the watcher
   paths available when it starts; events delivered afterward remain pending.
   A `fresh` search waits for the assigned pass. After the daemon's
   first successful reconciliation, explicit `snapshot` search returns a
   consistent committed SQLite view while the writer progresses. A pass
   started solely by snapshot search can collect paths for up to 12 ms from
-  its original trigger; a fresh search or shutdown releases that window.
+  its original trigger; a fresh search, explicit index request or shutdown
+  releases that window.
   Refresh failures preserve committed data and leave work for the next
   trigger. See the [mixed-workload model and measurements](performance-mixed.md).
 - Indexing keeps one SQLite writer and overlaps adjacent file groups. The

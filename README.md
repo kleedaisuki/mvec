@@ -1,7 +1,8 @@
 # mvec
 
 mvec is a project-local semantic index daemon. It records file changes as they
-happen and updates one shared SQLite/Vec1 index on search or graceful shutdown.
+happen and updates one shared SQLite/Vec1 index on explicit indexing, search
+or graceful shutdown.
 CLI, MCP and optional HTTP clients query the same index. Results link to
 source lines and can include the complete matching text.
 
@@ -21,8 +22,8 @@ mvec "Where is native IR lowering implemented?"
 mvec daemon status
 ```
 
-Run commands from the project (or anywhere with `--project DIR`). The first
-search or status request launches the project's daemon if needed.
+Run commands from the project (or anywhere with `--project DIR`). Search,
+index and status requests launch the project's daemon if needed.
 New projects default to `mode = "auto"` and `consistency = "auto"`: the
 daemon chooses ranking and freshness independently. Use `--consistency fresh`
 to wait for pending indexing before retrieving hits. The first update after
@@ -70,7 +71,8 @@ the [adaptive search design](docs/adaptive-search.md),
 | `mvec daemon foreground` | Run in the terminal, with diagnostics on stderr. Equivalent to `mvec serve`; use it under a service supervisor. |
 
 Each command accepts `--project DIR`. `mvec status` remains the index-status
-command and can activate the daemon, as can search and MCP tool calls.
+command and can activate the daemon, as can explicit indexing, search and
+MCP tool calls.
 `stop` ends the current instance; the next index command can start a new one.
 Use `stop --hold` when other CLI or MCP clients should leave the daemon stopped.
 After upgrading, restart any MCP adapters still running an earlier mvec
@@ -120,6 +122,24 @@ Scoped retrieval ranks within the selected files before applying
 `mode: "exact"`; the freshness policy remains independent. The usual
 algorithm planner still runs for unscoped queries. HTTP and MCP expose the
 same optional `paths` string array.
+
+### Update the index explicitly
+
+```sh
+mvec index
+mvec index --project /path/to/project --format json
+```
+
+`mvec index` scans eligible workspace files, reuses unchanged embeddings
+and waits for the update to commit before reporting file, chunk and vector
+counts. It applies the project's ignore rules and removes deleted files from
+the index. It uses document embeddings only for new content that needs one;
+query embedding and ranking are separate search operations. This is useful
+after a checkout or before measuring warm searches. The daemon stays
+available under its existing idle policy, and algorithm `auto` still learns
+from real searches. `mvec status` remains an inspection command.
+
+Use `mvec search index` to search for the literal word `index`.
 
 ### Read a result
 

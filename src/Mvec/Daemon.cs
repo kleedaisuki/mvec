@@ -190,6 +190,7 @@ internal static class Daemon
                 return request.Method switch
                 {
                     "status" => Reply.From(indexer.Status(), Wire.Default.DaemonStatus),
+                    Request.Index => await IndexAsync(request, trace, token),
                     "search" or Request.ScopedSearch => await SearchAsync(request, trace, token),
                     _ => Reply.Fail("unknown_method", $"Unknown method: {request.Method}")
                 };
@@ -206,6 +207,21 @@ internal static class Daemon
                 Console.Error.WriteLine($"mvec: {request.Method}: {ex}");
                 return Reply.Fail("operation_failed", ex.Message);
             }
+        }
+
+        async Task<Reply> IndexAsync(Request request, TelemetryTrace? trace, CancellationToken token)
+        {
+            if (request.Query is not null || request.TopK is not null || request.Mode is not null
+                || request.LocationsOnly is not null || request.Consistency is not null || request.Paths is not null)
+                return Reply.Fail("invalid_request", "index takes no search parameters.");
+
+            var started = trace?.Stamp() ?? 0;
+            string? failure;
+            try { failure = await indexer.ReconcileAsync(indexing.Token, trace).WaitAsync(token); }
+            finally { trace?.Phase("refresh_wait", started); }
+            return failure is null
+                ? Reply.From(indexer.Status(), Wire.Default.DaemonStatus)
+                : Reply.Fail("indexing_failed", failure);
         }
 
         async Task<Reply> SearchAsync(Request request, TelemetryTrace? trace, CancellationToken token)

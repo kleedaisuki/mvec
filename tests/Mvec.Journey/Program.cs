@@ -47,6 +47,7 @@ internal sealed partial class Journey(string executable, string scratch)
         try
         {
             await ActivationAsync(Path.Join(working, "auto"));
+            await ExplicitIndexAsync(Path.Join(working, "index"));
             await DaemonLifecycleAsync(Path.Join(working, "control"));
             await EmbeddingCredentialsAsync(Path.Join(working, "keys"));
             await ForegroundFlushAsync(Path.Join(working, "flush"));
@@ -75,7 +76,7 @@ internal sealed partial class Journey(string executable, string scratch)
             await RetiredCacheAsync(Path.Join(working, "history"));
             await TraceAsync(Path.Join(working, "trace"));
             Check(routerCalls > 0 && voyageCalls > 0 && largestBatch > 1, "both provider adapters and batching exercised");
-            Console.WriteLine("mvec journey passed: daemon lifecycle, embedding credentials, path scopes, auto-start, deferred refresh, shutdown flush, exact and ANN, mixed fresh/snapshot agents, local updates, query deduplication, bounded history, correlated telemetry, restart, isolation and MCP");
+            Console.WriteLine("mvec journey passed: explicit indexing, daemon lifecycle, embedding credentials, path scopes, auto-start, deferred refresh, shutdown flush, exact and ANN, mixed fresh/snapshot agents, local updates, query deduplication, bounded history, correlated telemetry, restart, isolation and MCP");
         }
         finally { Directory.Delete(working, recursive: true); }
     }

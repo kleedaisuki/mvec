@@ -72,9 +72,9 @@ internal static partial class Program
         if (args[first] == "daemon" && IsDaemonCommand(args, first + 1))
             return await RunDaemonCommandAsync(args, first + 1, root, ct);
 
-        var command = args[first] is "init" or "serve" or "status" or "search" or "read" or "mcp"
+        var command = args[first] is "init" or "serve" or "status" or "search" or Request.Index or "read" or "mcp"
             ? args[first++] : "search";
-        using var trace = command is "status" or "search"
+        using var trace = command is "status" or "search" or Request.Index
             ? TelemetryTrace.Start("client", command, "cli") : null;
         var positional = new List<string>();
         string? mode = null;
@@ -105,12 +105,12 @@ internal static partial class Program
                 case "--mode" when command == "search": mode = Value(); break;
                 case "--consistency" when command == "search": consistency = Value(); break;
                 case "--chunk" when command == "search": chunks = true; break;
-                case "--format" when command is "search" or "status" or "mcp":
+                case "--format" when command is "search" or "status" or Request.Index or "mcp":
                     format = Output.ParseFormat(Value());
                     if (command == "mcp" && format == OutputFormat.Text)
                         throw new ArgumentException("mvec mcp expects --format compact or json.");
                     break;
-                case "--color" when command is "search" or "status":
+                case "--color" when command is "search" or "status" or Request.Index:
                     color = Output.ParseColor(Value());
                     break;
                 default: throw new ArgumentException($"Unknown option for {command}: {arg}");
@@ -151,6 +151,7 @@ internal static partial class Program
             case "mcp":
                 await Mcp.RunAsync(project, format == OutputFormat.Compact, ct);
                 return 0;
+            case Request.Index:
             case "status":
             case "search":
                 var locationsOnly = command == "search" && (format == OutputFormat.Compact ||
@@ -178,6 +179,7 @@ internal static partial class Program
           daemon COMMAND        Start, stop, restart, inspect or follow the project's daemon
           serve                 Alias for daemon foreground
           status                Show daemon and index status
+          index                 Reconcile the project and wait for the index update
           search QUERY [PATH_OR_REGEX ...]  Search files [--top-k N] [--mode exact|ann|hnsw|auto] [--consistency fresh|snapshot|auto]
           read PATH:START[-END] Print the current file's inclusive line range
           read PATH START [END] Same, with the path and lines as separate arguments
@@ -185,7 +187,7 @@ internal static partial class Program
         Without --project, use the nearest configured parent project.
         read paths are project-relative, or relative to the current directory outside a project.
         Commands that use the index start its background daemon as needed.
-        search/status: --format text|compact|json, --color auto|never|always.
+        index/search/status: --format text|compact|json, --color auto|never|always.
         Search scopes match any supplied project-relative path, subtree, or regex.
         Use path: to force a literal path and re: to force a regular expression.
         In a terminal, search shows locations and scores; --format text adds previews.

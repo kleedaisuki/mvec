@@ -8,6 +8,7 @@ internal sealed record Request(string Method, string? Query = null, int? TopK = 
     string? RequestId = null, string? Client = null,
     bool? LocationsOnly = null, string? Consistency = null, string[]? Paths = null)
 {
+    internal const string Index = "index";
     internal const string ScopedSearch = "search_scoped";
 
     public static string SearchMethod(string[]? paths) => paths is { Length: > 0 } ? ScopedSearch : "search";
