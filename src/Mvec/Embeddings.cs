@@ -1,4 +1,3 @@
-using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Runtime.InteropServices;
 using System.Text.Json.Serialization;
@@ -13,10 +12,10 @@ internal sealed class Embeddings(HttpClient http, EmbeddingConfig config)
     public async Task<byte[][]> GetAsync(string[] texts, bool query, CancellationToken ct, TelemetryTrace? provider = null)
     {
         using var request = new HttpRequestMessage(HttpMethod.Post, config.Url);
-        if (Environment.GetEnvironmentVariable(config.KeyVariable) is { Length: > 0 } key)
-            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", key);
+        if (config.Credential.Authorization(config.KeyVariable) is { } authorization)
+            request.Headers.Authorization = authorization;
         else if (!config.Url.IsLoopback)
-            throw new InvalidOperationException($"Set {config.KeyVariable} for the {config.Provider} embedding provider.");
+            throw new InvalidOperationException($"Set [embedding].api_key, [embedding].api_key_file or {config.KeyVariable} for the {config.Provider} embedding provider.");
 
         var model = query ? config.QueryModel ?? config.Model : config.Model;
         request.Content = config.Provider == "voyage"

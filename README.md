@@ -89,10 +89,6 @@ first search, using the current settings and credentials. A stop after a
 project configuration edit also skips the final update under the
 superseded settings.
 
-The background process inherits the environment of the command that starts
-it. Set embedding credentials in the shell or MCP client's environment
-before starting the daemon.
-
 Background diagnostics are in `.mvec/daemon.log`. Use local storage: only the
 daemon opens the SQLite database, which uses WAL shared memory. Set
 `MVEC_TELEMETRY_DIR="$PWD/.mvec/telemetry"` before starting the daemon and
@@ -137,7 +133,8 @@ out of version control.
 | `http` | `listen`, `token_env` | Optional HTTP query service. Omit the listener for local IPC only. See [HTTP and service setup](docs/http.md). |
 | `embedding` | `provider`, `model`, `dimensions` | Provider, document embedding model and output dimensions. The default is OpenRouter with `mongodb/voyage-code-4` (1024 dimensions). |
 | | `query_model` | Optional, defaults to the document model. Distinct models are accepted only within the compatible general-purpose Voyage 4 family, at the same dimension. |
-| | `route`, `key_env` | OpenRouter upstream slug (pinned). Secrets come from `OPENROUTER_API_KEY` or `VOYAGE_API_KEY`; override the variable name with `key_env`. |
+| | `route` | OpenRouter upstream slug (pinned). |
+| | `api_key`, `api_key_file`, `key_env` | Embedding API credential. See [credential sources](#embedding-credentials) below. |
 | | `batch_size`, `endpoint` | Maximum inputs per embedding request. An optional HTTPS endpoint overrides the provider URL; loopback HTTP is supported for local testing. |
 | | `document_parallelism` | Concurrent document batches (4 by default); use 1 for providers requiring serial submissions. |
 | | `query_cache_entries`, `query_cache_bytes`, `query_cache_seconds` | Query vector cache limits per daemon: 128 entries, 2 MiB of payload, and five minutes per entry by default. Zero entries sends each query to the provider; a zero byte or time limit retains only in-flight sharing. |
@@ -153,6 +150,36 @@ out of version control.
 | | `exclude` | Extra basename patterns (`*` and `?`) matched against any path component. |
 | | `respect_ignore_files` | Read repository ignore files while walking. Enabled in newly generated configurations. An existing configuration that omits this setting retains its previous file scope. |
 | | `retired_cache_bytes` | Inactive embedding payload retained for recent rewrites and reverts (8 MiB by default); active vectors remain searchable regardless of this budget. |
+
+### Embedding credentials
+
+In the existing `[embedding]` section of `.mvec/config.toml`, choose one
+explicit source:
+
+```toml
+# Option 1: a file containing just the key, on one line.
+api_key_file = ".mvec/embedding.key"
+
+# Option 2: the literal key in this project-local configuration.
+# api_key = "your-provider-key"
+```
+
+`api_key_file` accepts a path relative to the project root or an absolute
+path. Prefer a file under `.mvec/` or outside the project, including targets
+of symlinks used for rotation. The daemon excludes the configured key file
+and its resolved target from indexing when it loads the configuration.
+Give credential files and the project configuration user-only permissions.
+Apply edits or rotate a key file with `mvec daemon restart`; changing only
+the credential keeps the existing embedding space and stored vectors.
+
+Either explicit setting takes precedence over the environment. With both
+omitted, the daemon reads `key_env` or the provider's default variable
+(`OPENROUTER_API_KEY` or `VOYAGE_API_KEY`). For an existing variable named
+`API_KEY`, set `key_env = "API_KEY"` and export it before starting the daemon.
+An automatically started daemon inherits the environment of the CLI or MCP
+adapter that launches it.
+
+### Provider and index scope
 
 For direct Voyage, replace the embedding section with:
 

@@ -40,6 +40,7 @@ internal sealed partial class Journey(string executable, string scratch)
         builder.WebHost.UseUrls("http://127.0.0.1:0");
         await using var api = builder.Build();
         api.MapPost("/embeddings", EmbedAsync);
+        api.MapPost("/credentials/embeddings", CredentialEmbeddingAsync);
         await api.StartAsync();
         var address = api.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single();
         endpoint = address + "/embeddings";
@@ -47,6 +48,7 @@ internal sealed partial class Journey(string executable, string scratch)
         {
             await ActivationAsync(Path.Join(working, "auto"));
             await DaemonLifecycleAsync(Path.Join(working, "control"));
+            await EmbeddingCredentialsAsync(Path.Join(working, "keys"));
             await ForegroundFlushAsync(Path.Join(working, "flush"));
             await DeferredAsync(Path.Join(working, "defer"));
             await PartialDocumentWaveAsync(Path.Join(working, "wave"));
@@ -71,7 +73,7 @@ internal sealed partial class Journey(string executable, string scratch)
             await RetiredCacheAsync(Path.Join(working, "history"));
             await TraceAsync(Path.Join(working, "trace"));
             Check(routerCalls > 0 && voyageCalls > 0 && largestBatch > 1, "both provider adapters and batching exercised");
-            Console.WriteLine("mvec journey passed: daemon lifecycle, auto-start, deferred refresh, shutdown flush, exact and ANN, mixed fresh/snapshot agents, local updates, query deduplication, bounded history, correlated telemetry, restart, isolation and MCP");
+            Console.WriteLine("mvec journey passed: daemon lifecycle, embedding credentials, auto-start, deferred refresh, shutdown flush, exact and ANN, mixed fresh/snapshot agents, local updates, query deduplication, bounded history, correlated telemetry, restart, isolation and MCP");
         }
         finally { Directory.Delete(working, recursive: true); }
     }
@@ -1004,6 +1006,8 @@ internal sealed partial class Journey(string executable, string scratch)
             psi.ArgumentList.Add(arg);
         if (project == traceProject)
             psi.Environment["MVEC_TELEMETRY_DIR"] = traceDirectory;
+        if (project == credentialProject)
+            psi.Environment[CredentialEnvironment] = EnvironmentCredential;
         return Process.Start(psi)!;
     }
 

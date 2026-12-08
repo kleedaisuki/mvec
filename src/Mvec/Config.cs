@@ -17,8 +17,18 @@ internal sealed class Config
 
     public static Config Load(Project project)
     {
-        var config = TomlSerializer.Deserialize(File.ReadAllText(project.ConfigPath), ConfigToml.Default.Config)
-            ?? throw new InvalidDataException("The project configuration is empty.");
+        Config config;
+        try
+        {
+            config = TomlSerializer.Deserialize(File.ReadAllText(project.ConfigPath), ConfigToml.Default.Config)
+                ?? throw new InvalidDataException("The project configuration is empty.");
+        }
+        catch (TomlException ex)
+        {
+            // Parser messages can quote source text, including an inline credential.
+            var location = ex.Line is { } line ? $" at line {line}, column {ex.Column}" : "";
+            throw new InvalidDataException($"Invalid TOML in {project.ConfigPath}{location}.");
+        }
         var e = config.Embedding;
         if (e.Provider is not ("openrouter" or "voyage") || string.IsNullOrWhiteSpace(e.Model)
             || e.Dimensions is < 1 or > 16384 || e.BatchSize is < 1 or > 128
@@ -44,6 +54,7 @@ internal sealed class Config
             throw new InvalidDataException("Invalid [index] chunk_chars, chunking, max_file_bytes, reconcile_seconds or retired_cache_bytes.");
         if (config.Daemon.IdleSeconds is < 0 or > 86400)
             throw new InvalidDataException("[daemon].idle_seconds must be between 0 and 86400 (0 keeps the daemon running).");
+        e.LoadCredential(project, i);
         return config;
     }
 
@@ -59,6 +70,7 @@ internal sealed class Config
         model = "mongodb/voyage-code-4"
         dimensions = 1024
         route = "voyageai"
+        # api_key_file = ".mvec/embedding.key" # Or api_key = "..."; otherwise use the provider's environment variable.
         batch_size = 32
         document_parallelism = 4
         query_cache_entries = 128
@@ -110,7 +122,17 @@ internal sealed class EmbeddingConfig
     [TomlPropertyName("query_cache_bytes")] public int QueryCacheBytes { get; set; } = 2 * 1024 * 1024;
     [TomlPropertyName("query_cache_seconds")] public int QueryCacheSeconds { get; set; } = 300;
     [TomlPropertyName("endpoint")] public string? Endpoint { get; set; }
+    [TomlPropertyName("api_key")] public string? ApiKey { get; set; }
+    [TomlPropertyName("api_key_file")] public string? ApiKeyFile { get; set; }
     [TomlPropertyName("key_env")] public string? KeyEnv { get; set; }
+
+    internal EmbeddingCredential Credential { get; private set; }
+
+    internal void LoadCredential(Project project, IndexConfig index)
+    {
+        Credential = EmbeddingCredential.Load(project, ApiKey, ApiKeyFile);
+        index.CredentialPaths = Credential.IndexExclusions;
+    }
 
     public Uri Url => new(Endpoint ?? (Provider == "voyage"
         ? "https://api.voyageai.com/v1/embeddings" : "https://openrouter.ai/api/v1/embeddings"));
@@ -154,6 +176,8 @@ internal sealed class IndexConfig
     [TomlPropertyName("reconcile_seconds")] public int ReconcileSeconds { get; set; } = 300;
     [TomlPropertyName("retired_cache_bytes")] public long RetiredCacheBytes { get; set; } = 8 * 1024 * 1024;
     [TomlPropertyName("exclude")] public string[] Exclude { get; set; } = [];
+
+    internal HashSet<string>? CredentialPaths { get; set; }
 }
 
 [TomlSerializable(typeof(Config))]
@@ -223,6 +247,8 @@ internal sealed class Project
 
     public bool Includes(string path, IndexConfig config)
     {
+        if (config.CredentialPaths?.Contains(path) == true)
+            return false;
         var names = path.AsSpan();
         foreach (var range in names.Split('/'))
             if (!IncludesComponent(names[range], config))

@@ -10,8 +10,8 @@ listen = "127.0.0.1:8765"
 
 Run `mvec serve --project /path/to/project` for foreground operation, or
 `mvec daemon start --project /path/to/project` for background operation.
-Supply embedding provider credentials in the daemon environment.
-Background operation follows
+Supply [embedding credentials](../README.md#embedding-credentials) in the
+project configuration or daemon environment. Background operation follows
 the project's idle policy; set `[daemon].idle_seconds = 0` to keep it
 available between requests. Attaching an HTTP client does not start a
 stopped daemon. A service supervisor should run foreground `serve` directly.

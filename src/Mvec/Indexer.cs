@@ -207,6 +207,7 @@ internal sealed partial class Indexer : IDisposable
                 reuseLayout = stableChunks && !indexed.Value;
             }
             var unchanged = false;
+            missing |= config.CredentialPaths?.Contains(path) == true;
             var doc = missing ? null : Document.Read(project, path, config.MaxFileBytes, indexedHash, out unchanged);
             if (unchanged || (doc is null && !indexed.Value))
                 return null;
