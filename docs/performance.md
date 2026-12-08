@@ -131,3 +131,75 @@ embedding. The query embedding took **83.05 ms** concurrently, then SQLite
 search took **2.39 ms**. Adding the two embedding durations would roughly
 double count remote waiting time. The shared IDs and monotonic phase
 durations establish the overlap independently of the A/B results.
+
+## Deployment: Native AOT vs. self-contained ReadyToRun
+
+Keep the current [Native AOT](https://learn.microsoft.com/dotnet/core/deploying/native-aot/)
+release. Both variants bundle the .NET runtime components they need. The tested
+[ReadyToRun](https://learn.microsoft.com/dotnet/core/deploying/ready-to-run)
+(R2R) variant ships CoreCLR and keeps tiered JIT available; Native AOT compiles
+managed code to a native image before deployment. mvec's CLI and MCP adapter
+launch the same executable on demand, so the release format affects short-lived
+clients as well as a daemon that retires after 900 seconds of inactivity by
+default.
+
+The comparison uses mvec `36846ff` and .NET SDK 11.0.100 on a Debian 13 Linux
+x64 VM with affinity to four vCPUs. Both Release builds load byte-identical
+SQLite and Vec1 libraries and have the same provider traffic and ordered
+search-result digests.
+The R2R build uses ordinary, untrimmed, directory-based publication with
+default tiered compilation. Summing the publish-directory file lengths,
+excluding `.dbg` and `.pdb`, gives 10.98 MiB in three files for Native AOT and
+84.64 MiB in 208 files for R2R.
+
+| Workload | Native AOT p50 | ReadyToRun p50 |
+| --- | ---: | ---: |
+| Short-lived CLI, `--help` | 9.1–9.2 ms | 47.7–49.3 ms |
+| First exact CLI search on a fresh small project | 145–166 ms | 618–625 ms |
+| First exact CLI search after daemon restart, committed index | 71–72 ms | 529–530 ms |
+| Fresh CLI process, daemon already serving | 21.2–21.6 ms | 145.7–146.5 ms |
+| Existing MCP connection, distinct queries | 4.8–4.9 ms | 5.7–6.2 ms |
+| Existing MCP connection, repeated cached query | 2.1–2.2 ms | 3.0–3.8 ms |
+| Existing MCP connection, flat exact over 1,392 vectors | 4.9–5.1 ms | 7.1–8.0 ms |
+
+Ranges span run medians in the two binary orders. Each order has 15 projects
+per cold case and 160 samples per listed short-lived or warm case.
+
+A daemon-only replay held the Native AOT MCP adapter and the committed
+1,392-vector index fixed, changing only the launched `__daemon` image
+(four restarts per variant in ABBA order, repeated twice). A Python Unix-socket
+client polled at 1 ms intervals and timed launch through the first successful
+`status`, before any timed search. Each daemon then handled one first search,
+256 distinct warm-up queries, and 128 measured distinct queries through the
+same adapter. All ordered result digests matched.
+
+| Daemon-only replay | Native AOT | ReadyToRun |
+| --- | ---: | ---: |
+| Launch through first successful `status`, p50 | 29.3 ms | 239.8 ms |
+| First exact search after `status`, p50 | 61.3 ms | 101.6 ms |
+| Warm distinct exact search, pooled p50 / p95 | 4.70 / 6.12 ms | 6.53 / 8.82 ms |
+| Daemon proportional set size (PSS), median after queries | 27.0 MiB | 69.5 MiB |
+| Daemon anonymous PSS, median after queries | 18.8 MiB | 22.2 MiB |
+
+These are whole-runtime comparisons, not attribution of the differences to
+JIT alone. Most of the observed PSS gap is outside anonymous memory. CoreCLR
+remains useful as a diagnostic build for managed heap inspection or for
+dependencies that require runtime code generation.
+
+```bash
+mkdir -p .temp/deployment
+dotnet publish src/Mvec/Mvec.csproj -c Release -r linux-x64 -o .temp/deployment/aot
+dotnet publish src/Mvec/Mvec.csproj -c Release -r linux-x64 --self-contained true \
+  -p:PublishAot=false -p:PublishReadyToRun=true -o .temp/deployment/r2r
+taskset -c 4-7 python3 benchmarks/run.py \
+  --binary aot=.temp/deployment/aot/mvec --binary r2r=.temp/deployment/r2r/mvec \
+  --samples 160 --cold-samples 15 --cold-files 48 --files 1200 --dimensions 256 \
+  --case cli_startup --case cold_cli --case reopen_cli --case warm_cli \
+  --case warm_mcp_distinct --case warm_mcp_repeat --case pipeline_mcp_distinct \
+  --case large_flat_exact --output .temp/deployment/forward.json
+```
+
+Repeat with the binary order swapped. This is process-cold activation with
+ordinary OS page-cache reuse and a deterministic loopback embedding provider
+at zero added delay. Real provider latency and large, first-time indexing
+increase the amount of work shared by both variants.
