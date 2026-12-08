@@ -9,7 +9,7 @@ source lines and can include the complete matching text.
 
 Download the native distribution from the
 [Actions run](https://github.com/kleedaisuki/mvec/actions/workflows/native.yml)
-for your platform. Keep the Vec1 and SQLite libraries alongside the executable.
+for your platform. Keep the Vec1, HNSW and SQLite libraries alongside the executable.
 On Unix, restore the executable bit if your archive extractor drops it
 (`chmod +x mvec`). On Windows use `mvec.exe`.
 
@@ -37,6 +37,23 @@ starts any due refresh and searches a complete committed SQLite view without
 waiting for document embeddings. Results can refer to an earlier saved
 version; use `fresh` after writing or prior to acting on a location that must
 reflect recent edits. See the [concurrent-agent execution model and benchmark](docs/performance-mixed.md).
+
+Storage policy and retrieval algorithm can be set independently:
+
+```sh
+mvec "where is the parser?" --consistency auto --mode auto
+mvec "where is the parser?" --consistency snapshot --mode exact
+```
+
+`--consistency auto` delegates when to wait for publication and how to use
+reader mappings to the storage controller. `--mode auto` delegates the
+algorithm and its latency–recall trade-off to the query planner. Use
+`--mode exact` for guaranteed exact ranking. Either setting can be used
+with a fixed policy on the other axis. The storage tiers describe reader
+residency and resource use; either tier can run any result algorithm. See
+the [adaptive search design](docs/adaptive-search.md),
+[storage workload results](docs/performance-storage-auto.md), and
+[algorithm replay results](docs/performance-dynamic.md).
 
 After 15 minutes without client activity by default, the daemon attempts a
 final update before exiting. Set `[daemon].idle_seconds = 0` to keep an
@@ -97,13 +114,13 @@ out of version control.
 | | `batch_size`, `endpoint` | Maximum inputs per embedding request. An optional HTTPS endpoint overrides the provider URL; loopback HTTP is supported for local testing. |
 | | `document_parallelism` | Concurrent document batches (4 by default); use 1 for providers requiring serial submissions. |
 | | `query_cache_entries`, `query_cache_bytes`, `query_cache_seconds` | Query vector cache limits per daemon: 128 entries, 2 MiB of payload, and five minutes per entry by default. Zero entries sends each query to the provider; a zero byte or time limit retains only in-flight sharing. |
-| `search` | `mode`, `train_min_vectors` | `exact` (default) or `ann`. An ANN project uses exact results until its first trained index is committed. |
-| | `probe`, `candidates` | Fraction of ANN buckets to probe and candidate multiplier. Larger values trade CPU for recall; request `--mode exact` to bypass ANN. |
-| | `consistency` | `fresh` (default) waits for the pending update. `snapshot` triggers the update but reads committed rows immediately after initialization. Override per search via CLI or MCP. |
+| `search` | `mode`, `train_min_vectors` | `exact` (default), Vec1 IVF `ann`, `hnsw`, or algorithm `auto`. The response reports the algorithm actually used. |
+| | `probe`, `candidates`, `hnsw_ef` | IVF probe fraction, raw candidate multiplier, and HNSW search effort. Algorithm auto chooses its own operating point. |
+| | `consistency` | `fresh` (default) waits for pending indexing; `snapshot` reads committed rows after initialization; storage `auto` chooses the wait and read-side resource policy. |
 | | `top_k` | Default result count across clients, 10. Clients can request 1–100 results explicitly. |
-| | `reader_parallelism` | Maximum simultaneous SQLite ranking readers, 1–32. The default 0 automatically selects up to four readers within the process CPU allocation. |
+| | `reader_parallelism` | Simultaneous SQLite ranking reader limit for fixed storage policies, 1–32. The default 0 selects up to four readers within the process CPU allocation. Storage auto treats the setting as a starting hint and adjusts to observed queue and service costs. |
 | | `overlap_query` | Start a query embedding while documents are refreshed (default true). Set false to send the query only after a successful refresh. |
-| | `mmap_bytes` | Optional SQLite memory-map window per ranking reader, from 0 (default) to 268435456 bytes. Useful for dense searches on reliable local storage. |
+| | `mmap_bytes` | SQLite memory-map window per ranking reader, from 0 (default) to 268435456 bytes. Storage auto can choose another effective window. |
 | `index` | `chunk_chars`, `max_file_bytes`, `reconcile_seconds` | Target characters per chunk, per-file byte limit, and elapsed time after which the next index update does a recovery scan. The interval itself starts no work. |
 | | `chunking` | `line` (default) keeps canonical line-based boundaries. `stable` reuses identical decoded text around local edits and rebases chunk locations. It keeps existing unchanged indexes and can produce different chunk boundaries on edited files. |
 | | `exclude` | Extra basename patterns (`*` and `?`) matched against any path component. |

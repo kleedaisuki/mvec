@@ -131,6 +131,14 @@ search: index update + query embedding -> committed SQLite/Vec1 hits
   explains the same IVF recall/work trade-off and the additional loss from
   quantization. We do not quantize by default or add a separate ANN service:
   the Vec1 index and its update transactions share the authoritative database.
+- HNSW is a derivative of the active embedding rows, not a second
+  authoritative store. A background worker builds it from a SQLite snapshot
+  and applies committed membership changes in order. A ranking uses the
+  graph only when its revision matches the WAL snapshot; otherwise it can
+  fall back to exact against that same database view. The optional graph
+  checkpoint is validated against the embedding space and actual live
+  vector bytes before reuse. The [adaptive search design](adaptive-search.md)
+  separates algorithm selection from read freshness and cache residency.
 - The embedding space fingerprint includes provider, endpoint, upstream route,
   document model, dimensions and input formulation. Voyage's
   [document/query roles](https://www.mongodb.com/docs/voyageai/models/text-embeddings/)

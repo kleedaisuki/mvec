@@ -90,3 +90,63 @@ Raw experiment artifacts and isolated scripts:
 and `mmap-daemon-{0,40}.json`. The real-repository daemon pairs use
 `benchmarks/real_repo.py --share-flat --stage warm --batch-size 128
 --dimensions 256`, with RTT 0 or 40 ms and the two isolated binaries.
+
+## Large-corpus, four-reader control
+
+A follow-up on the [NYTimes replay fixture](performance-dynamic.md#data-and-setup)
+used 289,761 live 256-dimensional vectors in 353 SQLite BLOBs
+(297,878,544 vector-block bytes). The experimental extension reused Vec1's
+flat iterator and heap, and fed multiple queries from a single block load.
+All candidates and the application's distinct-file SQL projection ran in
+one SQLite WAL read transaction. This preserves the existing index as the
+sole source of truth.
+
+The original batch prototype's heap picked different row IDs at the exact
+distance cutoff on three of the first eight NYTimes queries. The shared
+Vec1 heap and scan order preserved both scores and file identities in the
+follow-up. The extension also matched 540 SQLite-ranked query results
+in focused checks across five dimensions, batch sizes 1–8, equal-distance
+ties, 32/64-bit row IDs, and a writer commit while a reader held an old
+snapshot. The SIMD fused path shares Vec1's exact AVX2 reduction for widths
+divisible by eight; other widths and architectures use Vec1's ordinary
+scorer while sharing the index scan. A rebuild from flat cosine to flat L2
+returned the explicit unsupported-model signal.
+
+The tie phenomenon changes the interpretation of recall by a small amount
+in this workload. As a secondary diagnostic on the earlier 192-query
+NYTimes daemon replay, rescore all returned files with exact Vec1 cosine and
+admit alternate paths with the same score as the exact tenth result. This
+raises mean HNSW recall versus exact from 91.67% to 92.34%, with p05
+remaining 60%. The ordinary file-ID metric keeps its original meaning.
+The scoring diagnostic is `.temp/vec1-exact-frontier/tie_recall.py`.
+
+A local pilot compared serial scans, four independent simultaneous
+readers, and one batch of four. It used the same fixture, 48 timed held-out
+queries, the same extension, late text fetching and the same mapping
+setting in each row. Numbers are medians for the **whole four-query
+group**, in milliseconds; the VM was also running other experiments, so
+these quantify the direction of the trade-off rather than an isolated
+daemon latency or throughput estimate.
+
+| Mapping | Four serial scans | Four independent readers | One batch scan |
+|---|---:|---:|---:|
+| Off | 843.30 | 330.11 | 231.47 |
+| 1 GiB | 346.82 | 134.42 | 104.95 |
+
+All 48 measured queries agreed on file identity, offsets, text and exact
+distance. The fair comparisons with independent readers were about **1.43×**
+without mapping and **1.28×** with mapping. The serial comparison
+illustrates memory reuse; independent readers represent the existing
+daemon's concurrent path. These results favor keeping the batch kernel
+and SQL entry point experimental: the gain has to cover the time to form
+an organic batch and carry its requests through a common snapshot, and
+the current product already supports independent readers.
+
+The scratch code and logs live under `.temp/vec1-exact-frontier`:
+`vec1-batch.patch`, `batch_contract.py`, `paired_batch.py`, and
+`paired.log`. A managed integration would group only ready exact requests
+with the same initial candidate budget and compatible reader policy.
+It would project each result in the pinned snapshot and use the ordinary
+exact widening path for requests with too few distinct files. IVF-trained
+indexes also require preserving query-specific bucket ordering at tied
+cutoffs; the experiment supports the flat cosine model.

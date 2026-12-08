@@ -467,7 +467,7 @@ def verify_mode(
     chosen = source.observed(search(client, source.query, consistency))
     selected_ms = elapsed_ms(launched, time.perf_counter_ns())
     require(
-        chosen in (old, old + 1) if consistency == "snapshot" else chosen == old + 1,
+        chosen in (old, old + 1) if consistency in ("snapshot", "auto") else chosen == old + 1,
         f"Unexpected post-edit visibility: {consistency or 'default fresh'} returned {chosen}",
     )
     second = time.perf_counter_ns()
@@ -576,6 +576,13 @@ def main() -> None:
         help="Send explicit consistency=fresh for the labeled binary",
     )
     parser.add_argument(
+        "--auto",
+        action="append",
+        default=[],
+        metavar="LABEL",
+        help="Send consistency=auto for the labeled binary",
+    )
+    parser.add_argument(
         "--edit-file", action="append", default=[], metavar="PROJECT_RELATIVE_PATH"
     )
     parser.add_argument("--agents", type=int, default=8)
@@ -615,11 +622,11 @@ def main() -> None:
     identities = {variant.label: binary_identity(variant) for variant in binaries}
     labels = {variant.label for variant in binaries}
     explicit_modes = {
-        name: mode for mode in ("snapshot", "fresh") for name in getattr(args, mode)
+        name: mode for mode in ("snapshot", "fresh", "auto") for name in getattr(args, mode)
     }
     require(
         len(labels) == len(binaries)
-        and len(explicit_modes) == len(args.snapshot) + len(args.fresh)
+        and len(explicit_modes) == len(args.snapshot) + len(args.fresh) + len(args.auto)
         and explicit_modes.keys() <= labels,
         "Provide distinct binary labels and specify each labeled consistency mode once",
     )

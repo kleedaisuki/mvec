@@ -9,6 +9,18 @@ An in-process HTTP fixture listens on loopback. It returns deterministic dense
 vectors with realistic JSON shape, never invokes a real service, and does not
 estimate token cost or semantic relevance.
 
+For a local recall diagnostic on actual stored embeddings, see
+[`ann_recall.py`](ann_recall.py) and the [real-vector replay](../docs/adaptive-search.md#real-vectors-separate-bucket-pruning-from-candidate-truncation).
+The diagnostic copies a flat checkpoint using a read-only connection and
+reports file-level recall, short results, and local latency across independent
+probe and candidate budgets.
+
+For public held-out vectors at larger scale, use
+[`dynamic_search.py`](dynamic_search.py). The
+[real-vector dynamic-search protocol](../docs/performance-dynamic.md) covers
+speed/recall trade-offs, cold graph construction, warm policy selection,
+actual daemon phases and concurrent file edits.
+
 ## Before/after
 
 Publish an unchanged baseline and the candidate into separate directories
@@ -273,6 +285,8 @@ local fixture maps source-version probes to the leading chunk of each edited
 path and embeds natural queries as ordinary deterministic vectors.
 `--telemetry ABSOLUTE_DIRECTORY` provides pass and ranking counts on a
 separate traced run. See the [measured results](../docs/performance-mixed.md).
+`--auto LABEL` selects adaptive storage for the labeled binary while keeping
+the ranking algorithm exact. See the [adaptive storage probe](../docs/performance-storage-auto.md).
 
 Use `--verify-own-saves --agents 8 --writers 8` when each logical agent edits
 one file and searches concurrently. Every editor burst also queues a fresh
