@@ -24,7 +24,7 @@ search: index update + query embedding -> committed SQLite/Vec1 hits
 - A valid search triggers an index update if work is due. The state machine
   permits one running pass and one queued successor. A pass takes the watcher
   paths available when it starts; events delivered afterward remain pending.
-  The default `fresh` search waits for the assigned pass. After the daemon's
+  A `fresh` search waits for the assigned pass. After the daemon's
   first successful reconciliation, explicit `snapshot` search returns a
   consistent committed SQLite view while the writer progresses. A pass
   started solely by snapshot search can collect paths for up to 12 ms from
@@ -127,6 +127,12 @@ search: index update + query embedding -> committed SQLite/Vec1 hits
   in the managed heap. A file can change immediately after the final hash
   read (the filesystem and SQLite do not share a transaction); subsequent
   watcher events reconcile it.
+- Scoped queries select file paths and rank their chunk references in the
+  same WAL snapshot. Literal subtrees are indexed ranges on platforms with
+  binary path matching; regular expressions evaluate path metadata without
+  scoring unrelated vectors. Vector identity is shared across files, so the
+  predicate belongs on paths, ahead of the per-file winner and top-k
+  selection. See [scoped ranking measurements](performance-dynamic.md#path-scoped-rank-cost).
 - [Vec1](https://sqlite.org/vec1doc.html) supports packed flat exact search
   and trained inverted-file (IVF) search. mvec uses full-precision cosine
   comparison in both modes, with IVF partition pruning for ANN. A search-driven

@@ -190,7 +190,7 @@ internal static class Daemon
                 return request.Method switch
                 {
                     "status" => Reply.From(indexer.Status(), Wire.Default.DaemonStatus),
-                    "search" => await SearchAsync(request, trace, token),
+                    "search" or Request.ScopedSearch => await SearchAsync(request, trace, token),
                     _ => Reply.Fail("unknown_method", $"Unknown method: {request.Method}")
                 };
             }
@@ -210,12 +210,19 @@ internal static class Daemon
 
         async Task<Reply> SearchAsync(Request request, TelemetryTrace? trace, CancellationToken token)
         {
+            if (request.Method != Request.SearchMethod(request.Paths))
+                return Reply.Fail("invalid_request", request.Method == Request.ScopedSearch
+                    ? "search_scoped requires at least one path pattern."
+                    : "Use search_scoped with path patterns.");
             var k = request.TopK ?? config.Search.TopK;
             var consistency = request.Consistency ?? config.Search.Consistency;
             if (k is < 1 or > 100 || (request.Mode is not null && !SearchPolicies.IsAlgorithm(request.Mode))
                 || !SearchPolicies.IsStorage(consistency)
                 || string.IsNullOrWhiteSpace(request.Query) || request.Query.Length > 16000)
                 return Reply.Fail("invalid_request", "search requires a query of 1–16000 characters, top_k of 1–100, mode exact, ann, hnsw or auto, and consistency fresh, snapshot or auto.");
+            var scope = PathScope.Compile(request.Paths);
+            if (scope?.IsUnrestricted == true)
+                scope = null;
             var started = trace?.Stamp() ?? 0;
             var refresh = indexer.RefreshAsync(indexing.Token, consistency, trace, token);
             var concurrentQuery = config.Search.OverlapQuery && !refresh.IsCompleted
@@ -251,7 +258,7 @@ internal static class Daemon
             {
                 result = await store.SearchAsync(query.Vector, k, request.Mode, includeText: request.LocationsOnly != true,
                     cacheable: config.Embedding.QueryCacheEntries > 0, trace: trace, ct: token,
-                    automaticStorage: automaticStorage);
+                    automaticStorage: automaticStorage, scope: scope);
             }
             finally { trace?.Phase("sqlite_search", started); }
             if (trace is not null)

@@ -682,3 +682,39 @@ interval was 1,120–1,142 ms, equivalent to 168–171 queries/s, or
 20.01–20.41× the exact arm. That combined batch rate includes the
 remaining scheduled writes and their publication, while the 603.31
 queries/s rate describes reply completions during the overlapping burst.
+
+## Path-scoped rank cost
+
+A path scope selects file references in the ranking WAL snapshot before
+scoring and taking one hit per file. A literal selector supplies two SQLite
+primary-key lookups: equality and a BINARY range for its descendants. Literal
+selectors share one JSON binding, so a shell-expanded list uses the same
+plan as one directory; a 1,536-selector control kept both primary-key
+lookups in `EXPLAIN QUERY PLAN` and returned ten hits. Regex predicates and
+case-insensitive literal matching test file-path metadata before visiting
+matching chunks. Scope ranking reports `exact` and does not train the
+unscoped algorithm or mapping-cost models. This uses
+[SQLite's indexed range scans](https://sqlite.org/queryplanner.html) for the
+common literal scope. A filtered graph traversal such as
+[ACORN](https://doi.org/10.1145/3654923) would have to bridge vector nodes to
+eligible file references; filtering a fixed global top-k instead would
+change the set of candidates available to a selective scope.
+
+On the existing 1,183,514-vector/1,183,514-file GloVe fixture, a single local
+SQLite connection opened the flat index read-only with a 256 MiB mmap
+window. The location-only top-10 query used the stored vector at embedding
+ID 400. Each arm ran once warm, then ten reads per selection with alternating
+order. Timings cover ranking SQL and fetching its rows, without embedding,
+IPC, concurrent writers, or application result caches.
+
+| Selected files/chunks | Distinct-ID score then join, p50 | One score per matching reference, p50 |
+| ---: | ---: | ---: |
+| 2,048 (one directory) | 11.36 ms | 11.08 ms |
+| 32,768 (16 disjoint directories) | 215.04 ms | 181.55 ms |
+
+Both plans returned identical ordered locations and scores. The reference
+plan materializes scoring before the file-window rank, avoiding a distinct
+ID pass and join. This corpus has one vector per file; shared embeddings
+in real projects are intentionally evaluated at each eligible file reference,
+so both files can participate independently. The numbers characterize
+literal path scopes, not regex evaluation or global ANN recall.

@@ -114,25 +114,28 @@ internal sealed class FileDiscovery(Project project, IndexConfig config, Action<
     private DirectoryState Root(string directory)
     {
         var parents = new Stack<string>();
-        var state = new DirectoryState(null, "", true, false);
+        var state = new DirectoryState(null, "", true);
         var parent = Path.GetDirectoryName(directory);
         while (parent is not null)
         {
             parents.Push(parent);
             if (GitDirectory(parent) is not null)
+            {
+                // Inherit only from the enclosing working tree; a standalone project
+                // starts applying Git-style rules at its own root.
+                while (parents.TryPop(out var ancestor))
+                    state = Load(ancestor, state, projectLocal: false);
                 break;
+            }
             parent = Path.GetDirectoryName(parent);
         }
-        while (parents.TryPop(out var ancestor))
-            state = Load(ancestor, state, projectLocal: false);
         return Load(directory, state);
     }
 
     private DirectoryState Load(string directory, DirectoryState parent, bool projectLocal = true)
     {
         var root = GitDirectory(directory);
-        var inGit = root is not null || parent.InGit;
-        var git = inGit ? ReadRules(Path.Join(directory, ".gitignore")) : [];
+        var git = ReadRules(Path.Join(directory, ".gitignore"));
         var ignore = projectLocal ? ReadRules(Path.Join(directory, ".ignore")) : [];
         var rg = projectLocal ? ReadRules(Path.Join(directory, ".rgignore")) : [];
         var exclude = root is not null ? ReadRules(Path.Join(root, "info", "exclude")) : [];
@@ -144,7 +147,7 @@ internal sealed class FileDiscovery(Project project, IndexConfig config, Action<
             scope = new(prefix.Length, root is not null, git, ignore, rg, exclude, parent.Scope,
                 parent.Scope?.HasAnchored == true || Array.Exists(git, Anchored) || Array.Exists(ignore, Anchored)
                     || Array.Exists(rg, Anchored) || Array.Exists(exclude, Anchored));
-        return new(scope, prefix, true, inGit);
+        return new(scope, prefix, true);
     }
 
     private static bool Anchored(IgnoreRule rule) => rule.Anchored;
@@ -275,7 +278,7 @@ internal sealed class FileDiscovery(Project project, IndexConfig config, Action<
         return null;
     }
 
-    private readonly record struct DirectoryState(Scope? Scope, string Prefix, bool Included, bool InGit);
+    private readonly record struct DirectoryState(Scope? Scope, string Prefix, bool Included);
 
     private sealed record Scope(int PrefixLength, bool GitBoundary, IgnoreRule[] Git, IgnoreRule[] Ignore,
         IgnoreRule[] Rg, IgnoreRule[] Exclude, Scope? Parent, bool HasAnchored);

@@ -19,13 +19,17 @@ internal sealed partial class Store
     private ulong leasedSlots;
 
     public async ValueTask<SearchReply> SearchAsync(byte[] vector, int k, string? requestedMode,
-        bool includeText, bool cacheable, TelemetryTrace? trace, CancellationToken ct, bool automaticStorage = false)
+        bool includeText, bool cacheable, TelemetryTrace? trace, CancellationToken ct, bool automaticStorage = false,
+        PathScope? scope = null)
     {
         ct.ThrowIfCancellationRequested();
         DescribeStorageTier(automaticStorage, trace);
+        if (scope?.IsUnrestricted == true)
+            scope = null;
+        cacheable &= scope is null;
         var policy = requestedMode ?? search.Mode;
-        var automaticAlgorithm = policy == "auto";
-        var plan = ChoosePlan(policy, k, includeText);
+        var automaticAlgorithm = scope is null && policy == "auto";
+        var plan = scope is null ? ChoosePlan(policy, k, includeText) : SearchPlan.Exact;
         var generation = plan.Algorithm == SearchAlgorithm.Hnsw ? HnswGeneration : 0;
         var key = new SearchKey(vector, k, plan, includeText, generation);
         var job = cacheable ? LookupSearch(key, register: false) : default;
@@ -57,7 +61,7 @@ internal sealed partial class Store
                 return hit;
             }
             if (job.Shared is null)
-                return ExecuteRanking(key, job.Owner, trace, automaticAlgorithm, automaticStorage, storageQueueTicks);
+                return ExecuteRanking(key, job.Owner, trace, automaticAlgorithm, automaticStorage, storageQueueTicks, scope, ct);
         }
         finally
         {
@@ -74,7 +78,7 @@ internal sealed partial class Store
     }
 
     private SearchReply ExecuteRanking(SearchKey key, Ranking? ranking, TelemetryTrace? trace,
-        bool automaticAlgorithm, bool automaticStorage, long storageQueueTicks)
+        bool automaticAlgorithm, bool automaticStorage, long storageQueueTicks, PathScope? scope, CancellationToken ct)
     {
         int slot;
         lock (poolGate)
@@ -88,7 +92,7 @@ internal sealed partial class Store
             trace?.Count("search_rank_executions", 1);
             var started = automaticAlgorithm ? Stopwatch.GetTimestamp() : 0;
             var (result, fallback, revision) = SearchWithReader(slot, key.Vector, key.Count, key.Plan, key.IncludeText, trace, automaticStorage,
-                storageQueueTicks);
+                storageQueueTicks, scope, ct);
             if (ranking is not null)
                 PublishRanking(key, ranking, result);
             if (automaticAlgorithm)
@@ -124,7 +128,7 @@ internal sealed partial class Store
 
     private (SearchReply Reply, RankFallback Fallback, long Revision) SearchWithReader(int slot, byte[] vector, int k, SearchPlan plan,
         bool includeText,
-        TelemetryTrace? trace, bool automaticStorage, long storageQueueTicks)
+        TelemetryTrace? trace, bool automaticStorage, long storageQueueTicks, PathScope? scope, CancellationToken ct)
     {
         if (slot != 0)
         {
@@ -139,6 +143,10 @@ internal sealed partial class Store
         (SearchReply, RankFallback, long) Rank(SqliteConnection db)
         {
             var read = BeginStorageRead(slot, db, automaticStorage, storageQueueTicks, plan, trace);
+            // Scoped scans use different work from a global exact scan. Share the
+            // reader policy without feeding scoped costs into its global model.
+            if (scope is not null)
+                return (RankScoped(db, scope, vector, k, includeText, trace, ct), RankFallback.None, 0);
             var result = SearchSnapshot(db, vector, k, plan, includeText, out var graphTicks, out var fallback, out var revision, trace,
                 measureGraph: automaticStorage);
             FinishStorageRead(read, result, graphTicks);

@@ -23,8 +23,9 @@ curl -fsS http://127.0.0.1:8765/search \
   -d '{"query":"where is the parser?","top_k":5,"consistency":"snapshot"}'
 ```
 
-POST `/search` takes `query` plus optional `top_k`, `mode`, `consistency`
-and `locations_only`. GET `/status` reports index state without doing index
+POST `/search` takes `query` plus optional `top_k`, `mode`, `consistency`,
+`locations_only` and a `paths` array of literal paths and regular
+expressions. GET `/status` reports index state without doing index
 work. The response is the same `{"ok":true,"result":...}` /
 `{"ok":false,"error":...}` envelope as [local IPC](ipc.md). Branch on
 `error.code` to distinguish a rejected query from a failed index update or

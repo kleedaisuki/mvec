@@ -11,7 +11,7 @@ internal static class Mcp
     private const int MaxToolCalls = 8;
     // The stdio transport requires one physical line per JSON-RPC response.
     private const string Tools = """{"tools":["""
-        + """{"name":"mvec_search","description":"Find project files by semantic relevance.","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"top_k":{"type":"integer","minimum":1,"maximum":100},"mode":{"enum":["exact","ann","hnsw","auto"],"description":"Choose the retrieval algorithm or let mvec plan it."},"consistency":{"enum":["fresh","snapshot","auto"],"description":"Fresh waits for pending indexing; snapshot reads committed data without waiting after initialization; auto selects the storage policy at runtime."}},"required":["query"]}},"""
+        + """{"name":"mvec_search","description":"Find project files by semantic relevance.","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"top_k":{"type":"integer","minimum":1,"maximum":100},"mode":{"enum":["exact","ann","hnsw","auto"],"description":"Choose the retrieval algorithm or let mvec plan it."},"consistency":{"enum":["fresh","snapshot","auto"],"description":"Fresh waits for pending indexing; snapshot reads committed data without waiting after initialization; auto selects the storage policy at runtime."},"paths":{"type":"array","items":{"type":"string"},"description":"Return paths matching any project-relative literal file, subtree, or regex. Prefix with path: or re: to force interpretation."}},"required":["query"]}},"""
         + """{"name":"mvec_status","description":"Get the project indexing status.","inputSchema":{"type":"object","properties":{}}}]}""";
 
     public static async Task RunAsync(Project project, bool compact, CancellationToken ct)
@@ -104,17 +104,17 @@ internal static class Mcp
             _ => throw new ArgumentException("Unknown tool.")
         };
 
-        using var trace = TelemetryTrace.Start("client", method, "mcp");
         var request = args.ValueKind == JsonValueKind.Undefined
             ? new Request(method)
             : args.Deserialize(Wire.Default.Request) ?? throw new JsonException();
         request = request with
         {
-            Method = method,
+            Method = method == "search" ? Request.SearchMethod(request.Paths) : method,
             LocationsOnly = compact && method == "search" ? true : null,
             RequestId = null,
             Client = null
         };
+        using var trace = TelemetryTrace.Start("client", request.Method, "mcp");
         Reply response;
         try { response = await Ipc.CallAsync(project, request, ct, trace); }
         catch (IOException ex) { response = Reply.Fail("daemon_unavailable", ex.Message); }

@@ -78,8 +78,8 @@ internal sealed class Config
         query_cache_seconds = 300
 
         [search]
-        mode = "exact" # exact, ann, hnsw, auto
-        consistency = "fresh" # fresh, snapshot, auto
+        mode = "auto" # exact, ann, hnsw, auto
+        consistency = "auto" # fresh, snapshot, auto
         top_k = 10
         reader_parallelism = 0 # Automatic, capped at four readers.
         train_min_vectors = 5000

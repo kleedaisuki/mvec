@@ -124,7 +124,7 @@ internal static partial class Program
             source.Write(new Project(root ?? Discover() ?? Environment.CurrentDirectory), Console.Out, ct);
             return 0;
         }
-        if (positional.Count != (command == "search" ? 1 : 0))
+        if (command == "search" ? positional.Count == 0 : positional.Count != 0)
             throw new ArgumentException($"Wrong number of arguments for {command}. Run mvec --help.");
         if (chunks && format == OutputFormat.Compact)
             throw new ArgumentException("--chunk requires text or JSON output.");
@@ -155,9 +155,11 @@ internal static partial class Program
             case "search":
                 var locationsOnly = command == "search" && (format == OutputFormat.Compact ||
                     format == OutputFormat.Auto && !Console.IsOutputRedirected);
-                var request = new Request(command, command == "search" ? positional[0] : null, k, mode,
+                var paths = positional.Count > 1 ? positional.Skip(1).ToArray() : null;
+                var method = command == "search" ? Request.SearchMethod(paths) : command;
+                var request = new Request(method, command == "search" ? positional[0] : null, k, mode,
                     LocationsOnly: locationsOnly ? true : null,
-                    Consistency: consistency);
+                    Consistency: consistency, Paths: paths);
                 var response = await Ipc.CallAsync(project, request, ct, trace);
                 var rendering = trace?.Stamp() ?? 0;
                 Output.WriteCli(command, response, format, color, chunks);
@@ -170,13 +172,13 @@ internal static partial class Program
     }
 
     private static void Help() => Console.WriteLine("""
-        Usage: mvec QUERY [options]
+        Usage: mvec QUERY [PATH_OR_REGEX ...] [options]
                mvec <command> [--project DIR] [options]
           init                  Write .mvec/config.toml
           daemon COMMAND        Start, stop, restart, inspect or follow the project's daemon
           serve                 Alias for daemon foreground
           status                Show daemon and index status
-          search QUERY          Search files [--top-k N] [--mode exact|ann|hnsw|auto] [--consistency fresh|snapshot|auto]
+          search QUERY [PATH_OR_REGEX ...]  Search files [--top-k N] [--mode exact|ann|hnsw|auto] [--consistency fresh|snapshot|auto]
           read PATH:START[-END] Print the current file's inclusive line range
           read PATH START [END] Same, with the path and lines as separate arguments
           mcp                   Serve MCP over stdio, forwarding to the daemon
@@ -184,6 +186,8 @@ internal static partial class Program
         read paths are project-relative, or relative to the current directory outside a project.
         Commands that use the index start its background daemon as needed.
         search/status: --format text|compact|json, --color auto|never|always.
+        Search scopes match any supplied project-relative path, subtree, or regex.
+        Use path: to force a literal path and re: to force a regular expression.
         In a terminal, search shows locations and scores; --format text adds previews.
         Use --chunk to show full indexed chunks, or -- before a reserved word used as a query.
         For daemon subcommands and logs, run mvec daemon --help.

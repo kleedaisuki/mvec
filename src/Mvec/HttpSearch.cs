@@ -177,8 +177,8 @@ internal static class HttpSearch
                 return;
             }
 
-            await DispatchAsync(response, new("search", input.Query, input.TopK, input.Mode,
-                LocationsOnly: input.LocationsOnly, Consistency: input.Consistency), ct);
+            await DispatchAsync(response, new(Request.SearchMethod(input.Paths), input.Query, input.TopK, input.Mode,
+                LocationsOnly: input.LocationsOnly, Consistency: input.Consistency, Paths: input.Paths), ct);
         }
 
         private async Task DispatchAsync(Response response, Request request, CancellationToken ct)
@@ -228,7 +228,8 @@ internal static class HttpSearch
     }
 }
 
-internal sealed record HttpSearchInput(string? Query, int? TopK, string? Mode, bool? LocationsOnly, string? Consistency);
+internal sealed record HttpSearchInput(string? Query, int? TopK, string? Mode, bool? LocationsOnly, string? Consistency,
+    string[]? Paths);
 
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.SnakeCaseLower)]
 [JsonSerializable(typeof(HttpSearchInput))]

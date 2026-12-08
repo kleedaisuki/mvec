@@ -23,8 +23,10 @@ mvec daemon status
 
 Run commands from the project (or anywhere with `--project DIR`). The first
 search or status request launches the project's daemon if needed.
-Search defaults to `fresh`: wait for the pending index update before
-retrieving hits. The first update after startup also reconciles changes made
+New projects default to `mode = "auto"` and `consistency = "auto"`: the
+daemon chooses ranking and freshness independently. Use `--consistency fresh`
+to wait for pending indexing before retrieving hits. The first update after
+startup also reconciles changes made
 while the daemon was offline. The watcher records changed paths between
 searches; concurrent requests share index work. Identical queries can share
 an embedding request and an in-flight ranking, or reuse their cached results
@@ -94,6 +96,31 @@ daemon opens the SQLite database, which uses WAL shared memory. Set
 `MVEC_TELEMETRY_DIR="$PWD/.mvec/telemetry"` before starting the daemon and
 clients for [local request traces](docs/telemetry.md).
 
+### Search within paths
+
+The first positional argument is the semantic query. Additional positional
+arguments restrict the search to the union of matching project paths:
+
+```sh
+mvec "performance test results" docs src
+mvec search "database locking" '^docs/.*\.md$' 're:^src/(Store|Indexer)'
+mvec "where is this reported?" 'path:docs/example[1].md'
+```
+
+Literal paths match the file itself or the directory's descendants, so
+`docs` includes `docs/guide.md` and excludes `docs-extra/guide.md`. A regular
+expression matches slash-separated paths relative to the project root.
+Quote an expression to pass it intact through the shell; use `re:` to force
+regular-expression interpretation or `path:` for a literal name containing
+metacharacters. A scope applies to the eligible paths in the committed index.
+Use `--consistency fresh` to wait for observed changes to ignore rules.
+
+Scoped retrieval ranks within the selected files before applying
+`--top-k`. It currently uses exact similarity inside the scope and reports
+`mode: "exact"`; the freshness policy remains independent. The usual
+algorithm planner still runs for unscoped queries. HTTP and MCP expose the
+same optional `paths` string array.
+
 ### Read a result
 
 Interactive `search` defaults to ranked, highlighted `path:line[-line]`
@@ -138,9 +165,9 @@ out of version control.
 | | `batch_size`, `endpoint` | Maximum inputs per embedding request. An optional HTTPS endpoint overrides the provider URL; loopback HTTP is supported for local testing. |
 | | `document_parallelism` | Concurrent document batches (4 by default); use 1 for providers requiring serial submissions. |
 | | `query_cache_entries`, `query_cache_bytes`, `query_cache_seconds` | Query vector cache limits per daemon: 128 entries, 2 MiB of payload, and five minutes per entry by default. Zero entries sends each query to the provider; a zero byte or time limit retains only in-flight sharing. |
-| `search` | `mode`, `train_min_vectors` | `exact` (default), Vec1 IVF `ann`, `hnsw`, or algorithm `auto`. The response reports the algorithm actually used. |
+| `search` | `mode`, `train_min_vectors` | `exact`, Vec1 IVF `ann`, `hnsw`, or algorithm `auto` (generated default). The response reports the algorithm actually used. |
 | | `probe`, `candidates`, `hnsw_ef` | IVF probe fraction, raw candidate multiplier, and HNSW search effort. Algorithm auto chooses its own operating point. |
-| | `consistency` | `fresh` (default) waits for pending indexing; `snapshot` reads committed rows after initialization; storage `auto` gives likely updates a short deadline and manages read-side resources. |
+| | `consistency` | `fresh` waits for pending indexing; `snapshot` reads committed rows after initialization; storage `auto` (generated default) gives likely updates a short deadline and manages read-side resources. |
 | | `top_k` | Default result count across clients, 10. Clients can request 1–100 results explicitly. |
 | | `reader_parallelism` | Simultaneous SQLite ranking reader limit for fixed storage policies, 1–32. The default 0 selects up to four readers within the process CPU allocation. Storage auto treats the setting as a starting hint and adjusts to observed queue and service costs. |
 | | `overlap_query` | Start a query embedding while documents are refreshed (default true). Set false to send the query only after a successful refresh. |
@@ -150,6 +177,10 @@ out of version control.
 | | `exclude` | Extra basename patterns (`*` and `?`) matched against any path component. |
 | | `respect_ignore_files` | Read repository ignore files while walking. Enabled in newly generated configurations. An existing configuration that omits this setting retains its previous file scope. |
 | | `retired_cache_bytes` | Inactive embedding payload retained for recent rewrites and reverts (8 MiB by default); active vectors remain searchable regardless of this budget. |
+
+Existing configurations retain their settings. A hand-written or earlier
+configuration that omits either search setting retains the historical
+`exact` or `fresh` fallback; set both values to `"auto"` to opt in.
 
 ### Embedding credentials
 
@@ -207,6 +238,7 @@ embedding provider. The index and cached embeddings live under `.mvec/`.
 With `[index].respect_ignore_files = true`, the walker prunes ignored
 directories and applies cascading rules in precedence order:
 `.rgignore`, `.ignore`, `.gitignore`, then repository `.git/info/exclude`.
+Project-local `.gitignore` rules also work in standalone projects.
 Within one priority the closest scope and last matching rule win. A negation
 can reinclude a file inside a traversed directory, but cannot reopen a pruned
 directory. These rule files are controls rather than search documents.

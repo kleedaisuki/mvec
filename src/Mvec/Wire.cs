@@ -6,7 +6,12 @@ namespace Mvec;
 
 internal sealed record Request(string Method, string? Query = null, int? TopK = null, string? Mode = null,
     string? RequestId = null, string? Client = null,
-    bool? LocationsOnly = null, string? Consistency = null);
+    bool? LocationsOnly = null, string? Consistency = null, string[]? Paths = null)
+{
+    internal const string ScopedSearch = "search_scoped";
+
+    public static string SearchMethod(string[]? paths) => paths is { Length: > 0 } ? ScopedSearch : "search";
+}
 internal sealed record Reply(bool Ok, JsonElement? Result = null, RpcError? Error = null)
 {
     public static Reply From<T>(T value, JsonTypeInfo<T> type) => new(true, JsonSerializer.SerializeToElement(value, type));

@@ -32,6 +32,7 @@ requests. Requests do not include a project ID; the endpoint selects the project
 {"method":"search","query":"Where is native IR lowering implemented?","mode":"exact"}
 {"method":"search","query":"Where is native IR lowering implemented?","consistency":"snapshot"}
 {"method":"search","query":"Where is native IR lowering implemented?","mode":"auto","consistency":"auto"}
+{"method":"search_scoped","query":"Where is native IR lowering implemented?","paths":["docs","re:^src/.*\\.cs$"]}
 {"method":"status"}
 ```
 
@@ -39,14 +40,20 @@ Successful replies are `{"ok":true,"result":...}`. Unsuccessful replies are
 `{"ok":false,"error":{"code":"...","message":"..."}}`. Clients should branch on
 `ok` and `error.code`, not parse diagnostic messages.
 
+Scoped IPC clients use `search_scoped` with the optional search parameters
+and a nonempty `paths` array. The array selects the union of matching
+project-relative literal paths and regular expressions. Using a dedicated
+method lets an older daemon reject an unsupported scope rather than return
+unrestricted results. HTTP and MCP use their usual search entry points.
+
 Search clients that only need scores and locations can set
 `"locations_only":true`. The response uses the same shape with an empty
 `chunk` on each hit. Ordinary search keeps the original chunk text.
 
 ## Search results
 
-A valid search triggers any due update. With `consistency:"fresh"` (the
-project default), it waits for the pass that takes the pending watcher paths,
+A valid search triggers any due update. With `consistency:"fresh"`,
+it waits for the pass that takes the pending watcher paths,
 including any reconciliation due at that point. Concurrent searches can
 share that pass. A failed refresh returns `indexing_failed` and leaves work
 pending for a later trigger.
@@ -58,12 +65,15 @@ can commit several groups, so this may include a prefix of that update's
 commits. A detached refresh failure is visible in status and telemetry;
 snapshot search can continue reading committed data. Both modes use the same
 ranking rules and result schema. A missing consistency uses
-`[search].consistency`, which defaults to `fresh`.
+`[search].consistency`: `auto` in newly generated configurations and
+`fresh` as the fallback for an omitted project setting.
 With `consistency:"auto"`, the daemon chooses a wait policy and reader
 resource tier using its observed workload. Explicit freshness settings keep
 their established semantics. The independent `mode` field accepts `exact`,
 `ann`, `hnsw`, or `auto`; omitted values use the project's algorithm
 policy. The response reports the effective algorithm, not the word `auto`.
+Scoped ranking uses exact similarity over eligible paths before selecting
+the requested number of files.
 
 ```json
 {

@@ -50,7 +50,7 @@ internal sealed class TelemetryTrace : IDisposable
 
     private static string NewId() => Guid.NewGuid().ToString("N");
     private static string? MethodName(string? value) => value is "search" or "status" or "shutdown"
-        or DaemonControl.Info or DaemonControl.Stop or DaemonControl.Restart
+        or Request.ScopedSearch or DaemonControl.Info or DaemonControl.Stop or DaemonControl.Restart
         ? value : null;
 
     public long Stamp() => Stopwatch.GetTimestamp();
