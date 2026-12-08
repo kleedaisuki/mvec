@@ -8,13 +8,13 @@ internal readonly record struct QueryEmbedding(byte[] Vector, QueryEmbeddingOrig
 
 internal sealed class QueryEmbeddings(Embeddings embeddings, EmbeddingConfig config)
 {
-    private const int CacheBytes = 2 * 1024 * 1024;
-    private static readonly TimeSpan Lifetime = TimeSpan.FromMinutes(5);
     private readonly Lock gate = new();
     private readonly Dictionary<string, Task<byte[]>> active = new(StringComparer.Ordinal);
     private readonly Dictionary<string, LinkedListNode<Entry>> cached = new(StringComparer.Ordinal);
     private readonly LinkedList<Entry> recency = new();
     private readonly int limit = config.QueryCacheEntries;
+    private readonly int byteLimit = config.QueryCacheBytes;
+    private readonly TimeSpan lifetime = TimeSpan.FromSeconds(config.QueryCacheSeconds);
     private int bytes;
 
     public ValueTask<QueryEmbedding> GetAsync(string query, CancellationToken ct, TelemetryTrace? request = null)
@@ -28,7 +28,7 @@ internal sealed class QueryEmbeddings(Embeddings embeddings, EmbeddingConfig con
         {
             if (cached.TryGetValue(query, out var node))
             {
-                if (Stopwatch.GetElapsedTime(node.Value.Created) < Lifetime)
+                if (Stopwatch.GetElapsedTime(node.Value.Created) < lifetime)
                 {
                     recency.Remove(node);
                     recency.AddFirst(node);
@@ -66,11 +66,15 @@ internal sealed class QueryEmbeddings(Embeddings embeddings, EmbeddingConfig con
             var result = await FetchAsync(query, CancellationToken.None, request);
             lock (gate)
             {
-                var entry = new Entry(query, result.Vector, Stopwatch.GetTimestamp());
-                while (recency.Count >= limit || bytes + entry.Bytes > CacheBytes)
-                    Remove(recency.Last!);
-                cached.Add(query, recency.AddFirst(entry));
-                bytes += entry.Bytes;
+                var weight = 2 * query.Length + result.Vector.Length;
+                if (lifetime > TimeSpan.Zero && weight <= byteLimit)
+                {
+                    while (recency.Count >= limit || bytes + weight > byteLimit)
+                        Remove(recency.Last!);
+                    var entry = new Entry(query, result.Vector, Stopwatch.GetTimestamp());
+                    cached.Add(query, recency.AddFirst(entry));
+                    bytes += weight;
+                }
                 active.Remove(query);
             }
             pending.SetResult(result.Vector);

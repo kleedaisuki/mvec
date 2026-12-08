@@ -6,8 +6,6 @@ filesystem events -> pending work
                            v
 search or graceful exit -> index update -> document embeddings -> SQLite/Vec1
 search: index update + query embedding -> committed SQLite/Vec1 hits
-
-summary request -> versioned SQLite cache -> Responses API only on miss
 ```
 
 - The daemon holds the index lock for the lifetime of the process. The watcher
@@ -17,6 +15,12 @@ summary request -> versioned SQLite cache -> Responses API only on miss
   interval make a full filesystem reconciliation due at the next update.
   [`FileSystemWatcher`](https://learn.microsoft.com/en-us/dotnet/api/system.io.filesystemwatcher#remarks)
   may report several events for a single operation or drop events on overflow.
+- A reconciliation streams the walk instead of collecting a complete path
+  list. For ignore-aware projects, one pass owns its cache of directory scopes.
+  Directory entries can be pruned while their names are still spans, before
+  materializing a path, opening the file, hashing it or requesting an embedding.
+  An in-project ignore-rule change invalidates selection and schedules
+  reconciliation, including deletion of previously indexed paths now excluded.
 - A valid search triggers an index update if work is due. The state machine
   permits one running pass and one queued successor. A pass takes the watcher
   paths available when it starts; events delivered afterward remain pending.
@@ -59,8 +63,12 @@ summary request -> versioned SQLite cache -> Responses API only on miss
   [`InheritedHandles`](https://github.com/dotnet/runtime/blob/v11.0.0/src/libraries/System.Diagnostics.Process/src/System/Diagnostics/ProcessStartInfo.cs#L249-L292)
   list limits the child to its redirected stdio and leaves the caller's pipe
   flags unchanged. Unix keeps the default inheritance behavior.
+- An optional [HTTP listener](http.md) dispatches search and status into the
+  same project context as local IPC. It shares the index, query cache, reader
+  pool, reload guard and idle accounting; it requires no additional daemon.
 - A background daemon retires after 900 seconds between requests by default.
   In-flight requests keep it alive; recording watcher events does not.
+  A zero idle timeout or a supervised `mvec serve` keeps it running.
   Retirement closes the listener, drains accepted clients, and attempts a
   final update while still holding the index lock, requesting cancellation
   after 10 seconds. Forced termination relies on reconciliation at the next
@@ -100,9 +108,9 @@ summary request -> versioned SQLite cache -> Responses API only on miss
 - The maintenance writer and ranking readers use
   [SQLite WAL](https://www.sqlite.org/wal.html). The query HTTP call is outside
   any transaction; each ranking uses one committed SQL snapshot from candidate
-  selection through materializing result text. Rankings lease at most four
-  connections and release the lease before IPC serialization. The primary
-  connection is also the control reader for status and summaries. Overflow
+  selection through materializing result text. The default pool leases up to
+  four connections, configurable per project, and releases a lease before
+  transport serialization. The primary connection also reads status. Overflow
   readers open lazily and use 512 KiB pager targets. Optional per-reader
   mapping (`search.mmap_bytes`) leaves the write path unchanged; mappings
   refer to shared, reclaimable file pages, not separate copies of the vectors
@@ -130,11 +138,6 @@ summary request -> versioned SQLite cache -> Responses API only on miss
   format. Distinct query models are opt-in for the documented general-purpose
   Voyage 4 space only; code models are not in that family. Embedding spaces are
   never inferred from model names just because dimension counts match.
-- Summary cache keys include the summary model/profile and the original SHA-256.
-  A path points to the last actual summarized baseline, not the newest version
-  observed. This keeps small edits cumulative and makes it possible to return a
-  cached summary by hash after a move. The writer uses the regular SQLite
-  tables only. It is not invoked by the watcher.
 
 ## Edit-burst measurement
 
@@ -146,16 +149,3 @@ on-demand index submitted zero before search and one in total. Both submitted
 eight query inputs and all eight searches returned the final version. This
 measures provider input counts for a burst of saves, not provider latency or
 the savings when searches are interleaved with every save.
-
-## ChatGPT session
-
-The ChatGPT OAuth session is separate from SQLite, the embedding key, and the
-summary cache. The browser return goes to a short-lived loopback listener.
-[Sign in with ChatGPT registration](https://developers.openai.com/siwc/token-sharing-open-source/sign-in)
-uses a per-project stable host ID and issued client ID, PKCE and OIDC signature
-validation. Refresh and logout take an exclusive cross-process file lock so a
-rotating refresh token cannot be consumed twice. A local atomic replacement
-publishes the complete token set after renewal. Only a completed Responses
-stream is eligible to write a summary to SQLite. The application's published
-binary uses the official endpoints; the test harness injects a local OAuth and
-Responses fixture without adding an endpoint override to the CLI or TOML.

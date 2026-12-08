@@ -108,7 +108,8 @@ internal sealed partial class Indexer
             trace?.Count("paths_queued", paths.Count);
             trace?.Count("reconcile_passes", scan ? 1 : 0);
             ct.ThrowIfCancellationRequested();
-            var files = scan ? Reconcile(trace, ct) : ProcessEvents(paths, trace, ct);
+            var discovery = new FileDiscovery(project, config, (path, ex) => Report(path, ex));
+            var files = scan ? Reconcile(discovery, trace, ct) : ProcessEvents(discovery, paths, trace, ct);
             await ApplyAsync(files, trace, ct);
             ct.ThrowIfCancellationRequested();
             var started = trace?.Stamp() ?? 0;

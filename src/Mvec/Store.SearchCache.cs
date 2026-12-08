@@ -19,9 +19,8 @@ internal sealed partial class Store
     }
 
     private readonly Lock resultGate = new();
-    private static readonly int ReaderCount = Math.Min(4, Environment.ProcessorCount);
-    private readonly SqliteConnection?[] queryReaders = new SqliteConnection?[ReaderCount];
-    private readonly SemaphoreSlim querySlots = new(ReaderCount);
+    private readonly SqliteConnection?[] queryReaders;
+    private readonly SemaphoreSlim querySlots;
     private readonly Lock poolGate = new();
     private uint leasedSlots;
 

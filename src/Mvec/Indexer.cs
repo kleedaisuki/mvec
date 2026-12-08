@@ -1,4 +1,3 @@
-using System.IO.Enumeration;
 using System.Runtime.ExceptionServices;
 
 namespace Mvec;
@@ -6,11 +5,6 @@ namespace Mvec;
 internal sealed partial class Indexer : IDisposable
 {
     private const int CommitSize = 32;
-    private static readonly EnumerationOptions ScanOptions = new()
-    {
-        AttributesToSkip = 0,
-        IgnoreInaccessible = false
-    };
     private readonly Project project;
     private readonly IndexConfig config;
     private readonly Store store;
@@ -70,13 +64,17 @@ internal sealed partial class Indexer : IDisposable
 
     private void Signal(string fullPath)
     {
-        if (WatchedPath(fullPath) is { } path)
+        if (config.RespectIgnoreFiles && FileDiscovery.RulePath(project.Relative(fullPath)))
+            Scan();
+        else if (WatchedPath(fullPath) is { } path)
             Queue(path);
     }
 
     private void SignalRename(string oldFullPath, string fullPath)
     {
-        if (OperatingSystem.IsWindows() && Project.PathComparer.Equals(fullPath, oldFullPath))
+        if ((OperatingSystem.IsWindows() && Project.PathComparer.Equals(fullPath, oldFullPath))
+            || (config.RespectIgnoreFiles && (FileDiscovery.RulePath(project.Relative(fullPath))
+                || FileDiscovery.RulePath(project.Relative(oldFullPath)))))
         {
             Scan();
             return;
@@ -104,14 +102,14 @@ internal sealed partial class Indexer : IDisposable
         lock (gate) needsScan = true;
     }
 
-    private IEnumerable<PendingFile> Reconcile(TelemetryTrace? trace, CancellationToken ct)
+    private IEnumerable<PendingFile> Reconcile(FileDiscovery discovery, TelemetryTrace? trace, CancellationToken ct)
     {
         var start = trace?.Stamp() ?? 0;
         var known = store.IndexedFiles();
         var canReuseLayout = stableChunks && known.Count > 0;
         trace?.Phase("index_snapshot", start);
         var observed = OperatingSystem.IsWindows() ? new HashSet<string>(Project.PathComparer) : null;
-        foreach (var path in Files(project.Root, ct))
+        foreach (var path in discovery.Files(project.Root, ct))
         {
             var indexed = known.Remove(path, out var version);
             observed?.Add(path);
@@ -121,52 +119,12 @@ internal sealed partial class Indexer : IDisposable
         }
         foreach (var (path, version) in known)
             if (Stage(path, trace, ct, indexed: true, AcceptsRecipe(version.Recipe) ? version.Hash : null,
-                missing: observed?.Contains(path) == true || !project.Includes(path, config)) is { } file)
+                missing: observed?.Contains(path) == true || !project.Includes(path, config)
+                    || !discovery.Includes(path, isDirectory: false)) is { } file)
                 yield return file;
     }
 
     private bool AcceptsRecipe(string? stored) => stored == recipe || (stableChunks && stored == legacyRecipe);
-
-    private IEnumerable<string> Files(string directory, CancellationToken ct)
-    {
-        var dirs = new Stack<string>();
-        dirs.Push(directory);
-        while (dirs.TryPop(out var dir))
-        {
-            ct.ThrowIfCancellationRequested();
-            using var entries = OpenDirectory(dir);
-            while (entries is not null && ReadDirectory(entries, dir))
-            {
-                var (fullPath, isDirectory) = entries.Current;
-                if (isDirectory)
-                    dirs.Push(fullPath);
-                else
-                    yield return project.Relative(fullPath);
-            }
-        }
-    }
-
-    private IEnumerator<(string Path, bool IsDirectory)>? OpenDirectory(string directory)
-    {
-        try
-        {
-            return new FileSystemEnumerable<(string Path, bool IsDirectory)>(directory,
-                static (ref FileSystemEntry entry) => (entry.ToFullPath(), entry.IsDirectory), ScanOptions)
-            {
-                ShouldIncludePredicate = (ref FileSystemEntry entry) => Project.IncludesComponent(entry.FileName, config)
-                    && (entry.Attributes & FileAttributes.ReparsePoint) == 0
-            }.GetEnumerator();
-        }
-        catch (DirectoryNotFoundException) { return null; }
-        catch (UnauthorizedAccessException ex) { Report(project.Relative(directory), ex); return null; }
-    }
-
-    private bool ReadDirectory(IEnumerator<(string Path, bool IsDirectory)> entries, string directory)
-    {
-        try { return entries.MoveNext(); }
-        catch (DirectoryNotFoundException) { return false; }
-        catch (UnauthorizedAccessException ex) { Report(project.Relative(directory), ex); return false; }
-    }
 
     private static FileAttributes? Attributes(string path)
     {
@@ -175,20 +133,23 @@ internal sealed partial class Indexer : IDisposable
         catch (DirectoryNotFoundException) { return null; }
     }
 
-    private IEnumerable<PendingFile> ProcessEvents(HashSet<string> paths, TelemetryTrace? trace, CancellationToken ct)
+    private IEnumerable<PendingFile> ProcessEvents(FileDiscovery discovery, HashSet<string> paths, TelemetryTrace? trace,
+        CancellationToken ct)
     {
         var visited = paths.Count > 1 ? new HashSet<string>(StringComparer.Ordinal) : null;
         foreach (var path in paths)
         {
             var absolute = project.Resolve(path);
             var attrs = Attributes(absolute);
-            if (visited?.Add(path) != false && Stage(path, trace, ct) is { } file)
+            var directory = (attrs & FileAttributes.Directory) == FileAttributes.Directory;
+            var included = discovery.Includes(path, directory);
+            if (visited?.Add(path) != false && Stage(path, trace, ct, missing: !included) is { } file)
                 yield return file;
             if (attrs is { } present && (present & FileAttributes.Directory) == 0)
                 continue;
-            var descendants = IsDirectory(path, attrs) ? Files(absolute, ct) : store.Descendants(path);
+            var descendants = included && IsDirectory(path, attrs) ? discovery.Files(absolute, ct) : store.Descendants(path);
             foreach (var descendant in descendants)
-                if (visited?.Add(descendant) != false && Stage(descendant, trace, ct) is { } child)
+                if (visited?.Add(descendant) != false && Stage(descendant, trace, ct, missing: !included) is { } child)
                     yield return child;
         }
     }

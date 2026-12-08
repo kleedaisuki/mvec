@@ -2,9 +2,8 @@
 
 mvec is a project-local semantic index daemon. It records file changes as they
 happen and updates one shared SQLite/Vec1 index on search or graceful shutdown.
-CLI, MCP and other clients query the same index. It does not parse code into
-symbols or run agent workflows. Document summaries are opt-in and generated
-only on request.
+CLI, MCP and optional HTTP clients query the same index. Results link to
+source lines and can include the complete matching text.
 
 ## Quick start
 
@@ -18,19 +17,18 @@ On Unix, restore the executable bit if your archive extractor drops it
 cd /path/to/project
 mvec init
 # Set OPENROUTER_API_KEY in your shell before running index commands.
-mvec search "Where is native IR lowering implemented?" --top-k 10
+mvec "Where is native IR lowering implemented?"
 mvec status
 ```
 
 Run commands from the project (or anywhere with `--project DIR`). The first
-search, status or summary request launches the project's daemon if needed.
+search or status request launches the project's daemon if needed.
 Search defaults to `fresh`: wait for the pending index update before
 retrieving hits. The first update after startup also reconciles changes made
 while the daemon was offline. The watcher records changed paths between
 searches; concurrent requests share index work. Identical queries can share
 an embedding request and an in-flight ranking, or reuse their cached results
-for the current committed index revision. Status and summary leave index
-work pending.
+for the current committed index revision. Status leaves index work pending.
 
 For multiple agents exploring while others edit, use
 `mvec search "where is the parser?" --consistency snapshot` or pass
@@ -41,10 +39,11 @@ version; use `fresh` after writing or prior to acting on a location that must
 reflect recent edits. See the [concurrent-agent execution model and benchmark](docs/performance-mixed.md).
 
 After 15 minutes without client activity by default, the daemon attempts a
-final update before exiting. Like a graceful foreground stop, it requests
-cancellation of that update after 10 seconds. After a forced stop, the next
-daemon reopens the committed index and reconciles remaining changes on its
-first update.
+final update before exiting. Set `[daemon].idle_seconds = 0` to keep an
+on-demand daemon running between requests. For an explicitly supervised
+process, run `mvec serve --project /path/to/project`. Graceful stops give the
+final update a 10-second budget; a replacement reconciles offline changes
+on its first search.
 
 The background process inherits the environment of the command that starts
 it. Set embedding credentials in the shell or MCP client's environment
@@ -55,12 +54,28 @@ only the daemon opens the SQLite database, which uses WAL shared memory.
 Set `MVEC_TELEMETRY_DIR="$PWD/.mvec/telemetry"` before starting the daemon and
 clients for [local request traces](docs/telemetry.md).
 
-### Output formats
+### Read a result
 
 Interactive `search` defaults to ranked, highlighted `path:line[-line]`
 locations followed by cosine similarity scores. Add `--format text` for
-short previews. Redirected output still defaults to full JSON, so existing
-scripts work unchanged.
+short previews, or `--chunk` for complete multiline chunks from the searched
+index, with a location heading for each hit:
+
+```sh
+mvec "Where is native IR lowering implemented?" --top-k 3 --chunk
+mvec read 'src/compiler.c:34-62'
+mvec read 'docs/design notes.md' 12 28
+```
+
+`read` reads the current file directly and uses one-based inclusive lines.
+Use `--chunk` to see the version returned by the search instead; a
+`snapshot` result can point to an older file version. Paths passed to
+`read` are relative to the project root (or the current directory when run
+outside an initialized project). `mvec search QUERY` remains available, and
+`mvec -- QUERY` treats a command name as a literal query.
+
+Redirected search output still defaults to full JSON, so existing scripts
+work unchanged.
 Use `--format json` to request that format explicitly or `--format compact`
 for plain, uncolored locations. Terminal styling honors
 [`NO_COLOR`](https://no-color.org/) and `--color auto|never|always`.
@@ -68,30 +83,32 @@ for plain, uncolored locations. Terminal styling honors
 ## Configuration
 
 `mvec init` creates `.mvec/config.toml` without replacing existing settings.
-The next index command picks up edits automatically in background mode.
+The next client request picks up edits automatically in background mode.
 If you run `mvec serve` explicitly, restart it to apply edits. Keep `.mvec/`
 out of version control.
 
 | Section | Setting | Meaning |
 | --- | --- | --- |
-| `daemon` | `idle_seconds` | Optional background idle timeout, 900 seconds by default. An active request is allowed to finish. |
+| `daemon` | `idle_seconds` | Background idle timeout, 900 seconds by default. Set to 0 for no idle retirement. |
+| `http` | `listen`, `token_env` | Optional HTTP query service. Omit the listener for local IPC only. See [HTTP and service setup](docs/http.md). |
 | `embedding` | `provider`, `model`, `dimensions` | Provider, document embedding model and output dimensions. The default is OpenRouter with `mongodb/voyage-code-4` (1024 dimensions). |
 | | `query_model` | Optional, defaults to the document model. Distinct models are accepted only within the compatible general-purpose Voyage 4 family, at the same dimension. |
 | | `route`, `key_env` | OpenRouter upstream slug (pinned). Secrets come from `OPENROUTER_API_KEY` or `VOYAGE_API_KEY`; override the variable name with `key_env`. |
 | | `batch_size`, `endpoint` | Maximum inputs per embedding request. An optional HTTPS endpoint overrides the provider URL; loopback HTTP is supported for local testing. |
 | | `document_parallelism` | Concurrent document batches (4 by default); use 1 for providers requiring serial submissions. |
-| | `query_cache_entries` | Up to 128 recent exact-query vectors per daemon by default, also capped at 2 MiB of payload and five minutes per entry. Set 0 to use the provider on each search. |
+| | `query_cache_entries`, `query_cache_bytes`, `query_cache_seconds` | Query vector cache limits per daemon: 128 entries, 2 MiB of payload, and five minutes per entry by default. Zero entries sends each query to the provider; a zero byte or time limit retains only in-flight sharing. |
 | `search` | `mode`, `train_min_vectors` | `exact` (default) or `ann`. An ANN project uses exact results until its first trained index is committed. |
 | | `probe`, `candidates` | Fraction of ANN buckets to probe and candidate multiplier. Larger values trade CPU for recall; request `--mode exact` to bypass ANN. |
 | | `consistency` | `fresh` (default) waits for the pending update. `snapshot` triggers the update but reads committed rows immediately after initialization. Override per search via CLI or MCP. |
+| | `top_k` | Default result count across clients, 10. Clients can request 1–100 results explicitly. |
+| | `reader_parallelism` | Maximum simultaneous SQLite ranking readers, 1–32. The default 0 automatically selects up to four readers within the process CPU allocation. |
 | | `overlap_query` | Start a query embedding while documents are refreshed (default true). Set false to send the query only after a successful refresh. |
 | | `mmap_bytes` | Optional SQLite memory-map window per ranking reader, from 0 (default) to 268435456 bytes. Useful for dense searches on reliable local storage. |
 | `index` | `chunk_chars`, `max_file_bytes`, `reconcile_seconds` | Target characters per chunk, per-file byte limit, and elapsed time after which the next index update does a recovery scan. The interval itself starts no work. |
 | | `chunking` | `line` (default) keeps canonical line-based boundaries. `stable` reuses identical decoded text around local edits and rebases chunk locations. It keeps existing unchanged indexes and can produce different chunk boundaries on edited files. |
 | | `exclude` | Extra basename patterns (`*` and `?`) matched against any path component. |
+| | `respect_ignore_files` | Read repository ignore files while walking. Enabled in newly generated configurations. An existing configuration that omits this setting retains its previous file scope. |
 | | `retired_cache_bytes` | Inactive embedding payload retained for recent rewrites and reverts (8 MiB by default); active vectors remain searchable regardless of this budget. |
-| `summary` | `enabled`, `model` | Off by default. Set an account-available ChatGPT model slug; see `mvec models`. |
-| | `change_threshold`, `max_chars` | Fraction of changed text that triggers regeneration on request, and summary input size limit. |
 
 For direct Voyage, replace the embedding section with:
 
@@ -113,60 +130,30 @@ compatible query model does not. See [MongoDB's compatibility rules](https://www
 The daemon indexes UTF-8 and BOM-identified UTF-16 text, skipping binaries,
 symlinks/reparse points, and the default exclusions `.mvec`, `.git`, `.hg`,
 `.svn`, `.temp`, `node_modules`, `bin`, `obj`, `.env`, `.env.*`, and
-`*.env`. The daemon sends the selected chunks and user queries to the configured
-embedding provider. The index does not interpret `.gitignore`; configure
-`index.exclude` for other paths you do not want sent. Index, cached embeddings,
-and cached summary source are local project data under `.mvec/`.
+`*.env`. The daemon sends selected chunks and user queries to the configured
+embedding provider. The index and cached embeddings live under `.mvec/`.
 
-### On-demand summaries
+With `[index].respect_ignore_files = true`, the walker prunes ignored
+directories and applies cascading rules in precedence order:
+`.rgignore`, `.ignore`, `.gitignore`, then repository `.git/info/exclude`.
+Within one priority the closest scope and last matching rule win. A negation
+can reinclude a file inside a traversed directory, but cannot reopen a pruned
+directory. These rule files are controls rather than search documents.
+The walker, like ripgrep, applies rules to tracked and untracked paths alike;
+user-global Git excludes are outside the project policy. Built-in exclusions
+and `index.exclude` always win. See the [ripgrep guide](https://github.com/BurntSushi/ripgrep/blob/master/GUIDE.md)
+and [Git pattern reference](https://git-scm.com/docs/gitignore).
 
-mvec uses [Sign in with ChatGPT](https://developers.openai.com/siwc/token-sharing-open-source)
-directly. There is no Codex or OpenAI API key requirement. From the project,
-log in as the OS user who runs the daemon, then list your account's models:
+### Upgrading from a release with document summaries
 
-```sh
-mvec login
-mvec models
-```
-
-The browser asks you to grant mvec permission to use your ChatGPT plan. Set
-the chosen model slug in `.mvec/config.toml`:
-
-```toml
-[summary]
-enabled = true
-model = "gpt-6.1-sol" # Choose a slug printed by mvec models.
-```
-
-```sh
-mvec summary docs/design.md               # Generates if missing/stale
-mvec summary docs/design.md --cache-only   # Never uses the ChatGPT session
-mvec logout                              # Revoke the project session
-```
-
-The project keeps one linked account. `mvec login` reauthorizes that
-registration; `mvec logout` removes its session while retaining the
-registration and summary cache. Credentials under `.mvec/` are not portable:
-they are user-protected on Windows and owner-only on Unix. Do not share the
-project's state directory. Generation sends the requested file to OpenAI's
-[Responses API](https://developers.openai.com/siwc/token-sharing-open-source/models-and-inference)
-with the granted subscription scope. Embedding credentials are separate; there
-is no fallback to bill an API key. Manage app usage in
-[ChatGPT Settings → Usage](https://chatgpt.com/settings/usage).
-
-For an SSH host, forward a fixed loopback port (e.g. `ssh -L 1455:127.0.0.1:1455 user@host`),
-run `mvec login --no-browser --port 1455` on the host, and open the printed URL
-on the machine that initiated the SSH session.
-
-An identical SHA-256 content version returns the cached text. Small edits
-reuse the previous summary without advancing its baseline; repeated small
-edits can eventually trigger regeneration. Results report both the current
-`document_hash` and the version that was actually summarized (`summary_hash`).
+The summary commands, tools and account integration have been removed.
+Existing projects can keep their vector index. Old `[summary]` tables in
+TOML are ignored; old database tables and account files remain untouched.
 
 ## Clients
 
 Use `mvec mcp --project /path/to/project` as an MCP stdio server command.
-It exposes `mvec_search`, `mvec_summary` and `mvec_status`. Tool calls start
+It exposes `mvec_search` and `mvec_status`. Tool calls start
 the daemon as needed; a parked MCP connection does not keep it alive. See the
 [IPC contract](docs/ipc.md) for SDKs and direct clients.
 Add `--format compact` to the MCP server arguments to use plain-text tool
@@ -192,5 +179,7 @@ or paid requests are needed. GitHub Actions runs the same journey on Linux,
 Windows and macOS. See [architecture notes](docs/architecture.md),
 [benchmark commands](benchmarks/README.md), and the
 [measured performance comparison](docs/performance.md), including
+[ignore-aware discovery](docs/performance-discovery.md),
+[HTTP transport](docs/performance-http.md),
 [large local source corpora](docs/performance-real-corpora.md) and
 [incremental edits](docs/performance-incremental.md).

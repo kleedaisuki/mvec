@@ -203,3 +203,43 @@ Repeat with the binary order swapped. This is process-cold activation with
 ordinary OS page-cache reuse and a deterministic loopback embedding provider
 at zero added delay. Real provider latency and large, first-time indexing
 increase the amount of work shared by both variants.
+
+## CLI and service release
+
+The [ignore-aware discovery measurements](performance-discovery.md) compare
+file scope within one candidate as well as against the previous release.
+The [HTTP transport ablation](performance-http.md) separates startup cost
+from the rest of the feature set and records a persistent HTTP replay.
+
+The following legacy-scope comparison keeps corpus coverage and embedding
+traffic constant. It uses Native AOT with .NET SDK 11.0.100 on Forge
+(Linux x64), four allowed vCPUs, a deterministic loopback provider, and
+two orders of the old `36846ff` and final candidates. Execute the
+[standard benchmark runner](../benchmarks/README.md#beforeafter) with
+`--samples 160 --cold-samples 15 --cold-files 48 --files 1200 --dimensions 256`
+and the cases below. Ranges are run medians, not confidence intervals.
+
+| Workload | Previous p50 | Final p50 |
+| --- | ---: | ---: |
+| CLI help (`cli_startup`) | 8.83–9.18 ms | 9.75–10.47 ms |
+| First search on an unindexed small repo (`cold_cli`) | 168–171 ms | 177–185 ms |
+| First search after reopening a committed index (`reopen_cli`) | 70.0–72.1 ms | 73.4–76.3 ms |
+| Warm distinct MCP queries (`warm_mcp_distinct`) | 5.14–5.56 ms | 4.93–5.31 ms |
+| Warm burst of eight MCP queries (`pipeline_mcp_distinct`) | 13.92–14.55 ms | 14.04–14.79 ms |
+| Warm flat exact search (`large_flat_exact`) | 5.23–5.26 ms | 5.11–5.33 ms |
+
+Both orders returned the same ranked output in every search case. The direct
+Kestrel approach lowers the earlier full Web Host's CLI startup cost and
+retains the single-flight launcher, project index and local IPC fast path.
+The release image still grows from 9.18 to 11.42 MiB (stripped executable
+only), with an observable cost on CLI startup and on the small cold/reopen
+fixtures. Ignore-aware projects can avoid substantially more work when
+generated trees are present. Warm ranking and pipeline timings overlap.
+
+Two paired `real_repo.py --share-flat --stage reopen --stage warm --samples
+48 --rtt-ms 0` runs reused checkpoints on the MSYNC archive at
+`381aab66426dff4629b7fbc5c717d1cce442d5b7` with two allowed vCPUs. Warm
+distinct exact MCP medians ranged from 21.19–23.16 ms (previous) to
+21.08–22.13 ms (final), with identical ranked output in both orders. Single
+reopen observations ranged from 443.9–444.1 ms (previous) to 447–510 ms (final);
+these describe observed startup variance and do not establish an isolated cause.

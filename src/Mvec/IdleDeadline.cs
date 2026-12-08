@@ -8,7 +8,7 @@ internal sealed class IdleDeadline : IAsyncDisposable
     private readonly TimeSpan timeout;
     private readonly CancellationTokenSource listener;
     private readonly Timer? timer;
-    private long idleSince = Stopwatch.GetTimestamp();
+    private long idleSince;
     private int active;
     private bool retiring;
 
@@ -19,7 +19,17 @@ internal sealed class IdleDeadline : IAsyncDisposable
         if (timeout == Timeout.InfiniteTimeSpan)
             return;
         timer = new Timer(_ => Expire());
-        timer.Change(timeout, Timeout.InfiniteTimeSpan);
+    }
+
+    public void Arm()
+    {
+        if (timer is null)
+            return;
+        lock (sync)
+        {
+            if (active == 0 && !retiring)
+                Schedule();
+        }
     }
 
     public void Enter()
@@ -36,9 +46,14 @@ internal sealed class IdleDeadline : IAsyncDisposable
         {
             if (--active != 0 || retiring)
                 return;
-            idleSince = Stopwatch.GetTimestamp();
-            timer.Change(timeout, Timeout.InfiniteTimeSpan);
+            Schedule();
         }
+    }
+
+    private void Schedule()
+    {
+        idleSince = Stopwatch.GetTimestamp();
+        timer!.Change(timeout, Timeout.InfiniteTimeSpan);
     }
 
     private void Expire()

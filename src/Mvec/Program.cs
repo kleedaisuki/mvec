@@ -1,5 +1,4 @@
 using System.ComponentModel;
-using System.Diagnostics;
 using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -56,47 +55,41 @@ internal static partial class Program
 
     private static async Task<int> RunAsync(string[] args, CancellationToken ct)
     {
-        if (args.Length == 0 || args[0] is "--help" or "-h" or "help")
+        var first = 0;
+        string? root = null;
+        while (first < args.Length && args[first] == "--project")
         {
-            Console.WriteLine("""
-                Usage: mvec <command> [--project DIR] [options]
-                  init                 Write .mvec/config.toml
-                  serve                Optional: keep the daemon running in the foreground
-                  status               Show daemon and index status
-                  search QUERY         Search files [--top-k N] [--mode exact|ann] [--consistency fresh|snapshot]
-                  summary PATH         Get/generate a document summary [--cache-only]
-                  login                Authorize ChatGPT plan usage [--no-browser] [--port N]
-                  logout               Disconnect this project's ChatGPT session
-                  models               List ChatGPT model slugs for [summary].model
-                  mcp                  Serve MCP over stdio, forwarding to the daemon
-                Without --project, use the nearest configured parent project.
-                Commands that use the index start its background daemon as needed.
-                search/status/summary: --format text|compact|json, --color auto|never|always.
-                In a terminal, search shows locations and scores; --format text adds previews.
-                Redirected output stays JSON by default.
-                mcp: --format compact|json (default json), for tool results only.
-                """);
+            if (++first == args.Length)
+                throw new ArgumentException("Expected a value for --project.");
+            root = args[first++];
+        }
+        if (first == args.Length || args[first] is "--help" or "-h" or "help")
+        {
+            Help();
             return 0;
         }
 
-        var command = args[0];
-        using var trace = command is "status" or "search" or "summary"
+        var command = args[first] is "init" or "serve" or "status" or "search" or "read" or "mcp"
+            ? args[first++] : "search";
+        using var trace = command is "status" or "search"
             ? TelemetryTrace.Start("client", command, "cli") : null;
         var positional = new List<string>();
-        string? root = null;
         string? mode = null;
         string? consistency = null;
         int? k = null;
         var format = OutputFormat.Auto;
         var color = ColorMode.Auto;
-        var cacheOnly = false;
-        var noBrowser = false;
-        var port = 0;
+        var chunks = false;
         var parseOptions = true;
-        for (var i = 1; i < args.Length; i++)
+        for (var i = first; i < args.Length; i++)
         {
             var arg = args[i];
             if (parseOptions && arg == "--") { parseOptions = false; continue; }
+            if (parseOptions && arg is ("--help" or "-h"))
+            {
+                Help();
+                return 0;
+            }
             if (!parseOptions || !arg.StartsWith("--", StringComparison.Ordinal))
             {
                 positional.Add(arg);
@@ -108,25 +101,34 @@ internal static partial class Program
                 case "--top-k" when command == "search": k = int.Parse(Value(), CultureInfo.InvariantCulture); break;
                 case "--mode" when command == "search": mode = Value(); break;
                 case "--consistency" when command == "search": consistency = Value(); break;
-                case "--cache-only" when command == "summary": cacheOnly = true; break;
-                case "--format" when command is "search" or "status" or "summary" or "mcp":
+                case "--chunk" when command == "search": chunks = true; break;
+                case "--format" when command is "search" or "status" or "mcp":
                     format = Output.ParseFormat(Value());
                     if (command == "mcp" && format == OutputFormat.Text)
                         throw new ArgumentException("mvec mcp expects --format compact or json.");
                     break;
-                case "--color" when command is "search" or "status" or "summary":
+                case "--color" when command is "search" or "status":
                     color = Output.ParseColor(Value());
                     break;
-                case "--no-browser" when command == "login": noBrowser = true; break;
-                case "--port" when command == "login": port = int.Parse(Value(), CultureInfo.InvariantCulture); break;
                 default: throw new ArgumentException($"Unknown option for {command}: {arg}");
             }
             string Value() => ++i < args.Length ? args[i] : throw new ArgumentException($"Expected a value for {arg}.");
         }
 
-        var project = new Project(root ?? (command == "init" ? Environment.CurrentDirectory : Discover()));
-        if (positional.Count != (command is "search" or "summary" ? 1 : 0))
+        if (command == "read")
+        {
+            var source = SourceRange.Parse(positional);
+            source.Write(new Project(root ?? Discover() ?? Environment.CurrentDirectory), Console.Out, ct);
+            return 0;
+        }
+        if (positional.Count != (command == "search" ? 1 : 0))
             throw new ArgumentException($"Wrong number of arguments for {command}. Run mvec --help.");
+        if (chunks && format == OutputFormat.Compact)
+            throw new ArgumentException("--chunk requires text or JSON output.");
+        if (chunks && format == OutputFormat.Auto)
+            format = OutputFormat.Text;
+        var project = new Project(root ?? (command == "init" ? Environment.CurrentDirectory : Discover())
+            ?? throw new InvalidOperationException("No configured mvec project in this directory or its parents. Run mvec init."));
 
         switch (command)
         {
@@ -143,24 +145,19 @@ internal static partial class Program
             case "serve":
                 await Daemon.RunAsync(project, ct);
                 return 0;
-            case "login":
-            case "logout":
-            case "models":
-                return await RunAccountAsync(project, command, noBrowser, port, ct);
             case "mcp":
                 await Mcp.RunAsync(project, format == OutputFormat.Compact, ct);
                 return 0;
             case "status":
             case "search":
-            case "summary":
                 var locationsOnly = command == "search" && (format == OutputFormat.Compact ||
                     format == OutputFormat.Auto && !Console.IsOutputRedirected);
                 var request = new Request(command, command == "search" ? positional[0] : null, k, mode,
-                    command == "summary" ? positional[0] : null, cacheOnly, LocationsOnly: locationsOnly ? true : null,
+                    LocationsOnly: locationsOnly ? true : null,
                     Consistency: consistency);
                 var response = await Ipc.CallAsync(project, request, ct, trace);
                 var rendering = trace?.Stamp() ?? 0;
-                Output.WriteCli(command, response, format, color);
+                Output.WriteCli(command, response, format, color, chunks);
                 trace?.Phase("render", rendering);
                 trace?.Complete(response);
                 return response.Ok ? 0 : 1;
@@ -169,44 +166,31 @@ internal static partial class Program
         }
     }
 
-    private static async Task<int> RunAccountAsync(Project project, string command, bool noBrowser, int port, CancellationToken ct)
-    {
-        using var http = new HttpClient(new SocketsHttpHandler { AllowAutoRedirect = false })
-            { Timeout = TimeSpan.FromSeconds(30) };
-        var oauth = new ChatGptOAuth(project, http, ChatGptEndpoints.Official);
-        switch (command)
-        {
-            case "login":
-                if (!File.Exists(project.ConfigPath))
-                    throw new InvalidOperationException("Run mvec init in this project first.");
-                var account = await oauth.SignInAsync(port, uri =>
-                {
-                    Console.Error.WriteLine($"Continue with ChatGPT: {uri.AbsoluteUri}");
-                    if (!noBrowser)
-                    {
-                        try { Process.Start(new ProcessStartInfo(uri.AbsoluteUri) { UseShellExecute = true })?.Dispose(); }
-                        catch (Win32Exception) { Console.Error.WriteLine("Open the URL in a browser to continue."); }
-                    }
-                }, ct);
-                Console.WriteLine($"Authorized ChatGPT plan usage for {account}.");
-                return 0;
-            case "logout":
-                var revoked = await oauth.SignOutAsync(ct);
-                Console.WriteLine(revoked ? "Signed out of ChatGPT for this project."
-                    : "Local ChatGPT session removed. Remote revocation was not confirmed; disconnect mvec in ChatGPT Settings.");
-                return revoked ? 0 : 1;
-            default:
-                foreach (var model in await oauth.ModelsAsync(ct))
-                    Console.WriteLine($"{model.Slug}\t{model.Name}");
-                return 0;
-        }
-    }
+    private static void Help() => Console.WriteLine("""
+        Usage: mvec QUERY [options]
+               mvec <command> [--project DIR] [options]
+          init                  Write .mvec/config.toml
+          serve                 Run the project's daemon in the foreground
+          status                Show daemon and index status
+          search QUERY          Search files [--top-k N] [--mode exact|ann] [--consistency fresh|snapshot]
+          read PATH:START[-END] Print the current file's inclusive line range
+          read PATH START [END] Same, with the path and lines as separate arguments
+          mcp                   Serve MCP over stdio, forwarding to the daemon
+        Without --project, use the nearest configured parent project.
+        read paths are project-relative, or relative to the current directory outside a project.
+        Commands that use the index start its background daemon as needed.
+        search/status: --format text|compact|json, --color auto|never|always.
+        In a terminal, search shows locations and scores; --format text adds previews.
+        Use --chunk to show full indexed chunks, or -- before a reserved word used as a query.
+        Redirected output stays JSON by default.
+        mcp: --format compact|json (default json), for tool results only.
+        """);
 
-    private static string Discover()
+    private static string? Discover()
     {
         for (var dir = new DirectoryInfo(Environment.CurrentDirectory); dir is not null; dir = dir.Parent)
             if (File.Exists(Path.Join(dir.FullName, ".mvec", "config.toml")))
                 return dir.FullName;
-        throw new InvalidOperationException("No configured mvec project in this directory or its parents. Run mvec init.");
+        return null;
     }
 }

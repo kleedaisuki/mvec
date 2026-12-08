@@ -14,8 +14,9 @@ address length limit (104 bytes including the NUL on macOS). Commands without
 `--project` discover the nearest parent with `.mvec/config.toml`.
 
 The CLI and MCP adapter activate the background daemon on demand. Clients
-that use IPC directly and need a permanently available endpoint can still
-run `mvec serve`. A background endpoint can disappear after idle retirement
+that use IPC directly and need a permanently available endpoint can run
+`mvec serve` or configure `[daemon].idle_seconds = 0` and bootstrap the
+daemon once. A background endpoint can disappear after idle retirement
 or reject a request with `daemon_reloading` before dispatch on a config edit.
 
 Each connection carries one UTF-8 JSON request terminated by a newline and one
@@ -29,8 +30,6 @@ requests. Requests do not include a project ID; the endpoint selects the project
 {"method":"search","query":"Where is native IR lowering implemented?","mode":"exact"}
 {"method":"search","query":"Where is native IR lowering implemented?","consistency":"snapshot"}
 {"method":"status"}
-{"method":"summary","path":"docs/design.md","cache_only":true}
-{"method":"summary","path":"docs/design.md"}
 ```
 
 Successful replies are `{"ok":true,"result":...}`. Unsuccessful replies are
@@ -80,7 +79,8 @@ ranking rules and result schema. A missing consistency uses
 
 Hits are sorted by descending cosine similarity (scores are in [-1, 1]),
 one best chunk per file, with root-relative slash-separated paths. `top_k`
-defaults to 10 and must be from 1 to 100. Offsets are zero-based UTF-16 code
+uses the project default (10 unless configured) and must be from 1 to 100.
+Offsets are zero-based UTF-16 code
 units of decoded text (excluding BOM), with an exclusive end. Lines are
 one-based and inclusive. Locations refer to the committed snapshot. A file
 notification delivered after the update starts can be picked up on a later pass,
@@ -89,22 +89,13 @@ than requested if the probed buckets/candidate limit do not contain enough
 distinct paths. An untrained ANN project returns exact hits and reports
 `mode:"exact"`; clients may request exact results from a trained index as well.
 
-## Status and summaries
+## Status
 
 Status reports `files`, `chunks`, active `vectors`, current `mode`, the
 native `vec1` build information, `initial_scan_complete`, `busy`,
 `pending_paths` and `last_error` when present. `busy` reports a queued or active update;
 `pending_paths` counts paths waiting to be processed. An initial or recovery
-scan can still be due with zero pending paths. Status and summary requests do
-not start an index update.
-
-Summary results contain `path`, `document_hash`, `summary_hash`, `summary` and
-`cache` (`exact`, `small_change`, `generated`, `superseded`, or `miss`).
-A `miss` omits the summary fields. If the document changes while a requested
-summary is being generated, the cached result stays associated with the
-snapshot used as input. The returned current and summary hashes let the client
-decide whether to request a newer summary. An absent current file omits
-`document_hash`.
+scan can still be due with zero pending paths. Status leaves index work pending.
 
 MCP uses newline-delimited JSON-RPC stdio with the `2025-11-25` initialize
 handshake and accepts the earlier wire-compatible revisions. Tool calls forward

@@ -49,6 +49,9 @@ internal sealed partial class Store : IDisposable
         search = config.Search;
         retiredCacheBytes = config.Index.RetiredCacheBytes;
         writer = Open();
+        var readers = search.ReaderParallelism == 0 ? Math.Min(4, Environment.ProcessorCount) : search.ReaderParallelism;
+        queryReaders = new SqliteConnection?[readers];
+        querySlots = new SemaphoreSlim(readers);
         try
         {
             ConfigureVacuum(newDatabase);
@@ -61,21 +64,19 @@ internal sealed partial class Store : IDisposable
         catch
         {
             writer.Dispose();
+            querySlots.Dispose();
             throw;
         }
     }
 
-    private SqliteConnection Open(bool vectors = true)
+    private SqliteConnection Open()
     {
         var db = new SqliteConnection(connection);
         try
         {
             db.Open();
-            if (vectors)
-            {
-                var name = OperatingSystem.IsWindows() ? "vec1.dll" : OperatingSystem.IsMacOS() ? "vec1.dylib" : "vec1.so";
-                db.LoadExtension(Path.Join(AppContext.BaseDirectory, name));
-            }
+            var name = OperatingSystem.IsWindows() ? "vec1.dll" : OperatingSystem.IsMacOS() ? "vec1.dylib" : "vec1.so";
+            db.LoadExtension(Path.Join(AppContext.BaseDirectory, name));
             return db;
         }
         catch
@@ -105,16 +106,6 @@ internal sealed partial class Store : IDisposable
             ) WITHOUT ROWID;
             CREATE INDEX IF NOT EXISTS chunks_embedding ON chunks(embedding);
             CREATE VIRTUAL TABLE IF NOT EXISTS vectors USING vec1(vector);
-
-            CREATE TABLE IF NOT EXISTS summaries(
-                profile TEXT NOT NULL, hash TEXT NOT NULL, source TEXT NOT NULL, summary TEXT NOT NULL,
-                PRIMARY KEY(profile, hash)
-            ) WITHOUT ROWID;
-            CREATE TABLE IF NOT EXISTS summary_paths(
-                profile TEXT NOT NULL, path TEXT NOT NULL, hash TEXT NOT NULL,
-                PRIMARY KEY(profile, path),
-                FOREIGN KEY(profile, hash) REFERENCES summaries(profile, hash)
-            ) WITHOUT ROWID;
             """, tx);
         schema.ExecuteNonQuery();
         var space = Meta(writer, "space", tx);
@@ -351,45 +342,6 @@ internal sealed partial class Store : IDisposable
         }
     }
 
-    public CachedSummary? FindSummary(string profile, string hash, string path)
-    {
-        lock (readGate)
-        {
-            using var cmd = Sql(reader, """
-                SELECT hash, CASE WHEN hash<>$hash THEN source END, summary,
-                    EXISTS(SELECT 1 FROM summary_paths WHERE path=$path AND profile=$profile AND hash=summaries.hash)
-                FROM summaries
-                WHERE profile=$profile AND hash IN ($hash, (SELECT hash FROM summary_paths WHERE profile=$profile AND path=$path))
-                ORDER BY hash=$hash DESC LIMIT 1
-                """, null, ("$profile", profile), ("$hash", hash), ("$path", path));
-            using var rows = cmd.ExecuteReader();
-            return rows.Read() ? new(rows.GetString(0), rows.IsDBNull(1) ? null : rows.GetString(1),
-                rows.GetString(2), rows.GetBoolean(3)) : null;
-        }
-    }
-
-    public void LinkSummary(string profile, string path, string hash)
-    {
-        using (var existing = Open(vectors: false))
-        using (var cmd = Sql(existing, """
-            INSERT INTO summary_paths(profile,path,hash) VALUES($profile,$path,$hash)
-            ON CONFLICT(profile,path) DO UPDATE SET hash=excluded.hash WHERE hash<>excluded.hash
-            """, null, ("$profile", profile), ("$path", path), ("$hash", hash)))
-            cmd.ExecuteNonQuery();
-    }
-
-    public void SaveSummary(string profile, string path, SavedSummary summary)
-    {
-        using var db = Open(vectors: false);
-        using var cmd = Sql(db, """
-            INSERT OR IGNORE INTO summaries(profile,hash,source,summary) VALUES($profile,$hash,$source,$summary);
-            INSERT INTO summary_paths(profile,path,hash) VALUES($profile,$path,$hash)
-                ON CONFLICT(profile,path) DO UPDATE SET hash=excluded.hash;
-            """, null, ("$profile", profile), ("$path", path), ("$hash", summary.Hash),
-            ("$source", summary.Source), ("$summary", summary.Text));
-        cmd.ExecuteNonQuery();
-    }
-
     private static string? Meta(SqliteConnection db, string key, SqliteTransaction? tx = null)
     {
         using var cmd = Sql(db, "SELECT value FROM metadata WHERE key=$key", tx, ("$key", key));
@@ -421,6 +373,3 @@ internal sealed partial class Store : IDisposable
         writer.Dispose();
     }
 }
-
-internal sealed record SavedSummary(string Hash, string Source, string Text);
-internal sealed record CachedSummary(string Hash, string? PriorSource, string Text, bool AlreadyLinked);

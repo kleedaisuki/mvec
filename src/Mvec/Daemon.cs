@@ -4,7 +4,7 @@ internal static class Daemon
 {
     private static readonly TimeSpan FlushBudget = TimeSpan.FromSeconds(10);
 
-    public static async Task RunAsync(Project project, CancellationToken ct, ChatGptEndpoints? chatGptEndpoints = null,
+    public static async Task RunAsync(Project project, CancellationToken ct,
         bool background = false)
     {
         using var owner = DaemonLock.TryAcquire(project);
@@ -17,25 +17,26 @@ internal static class Daemon
 
         if (!background)
         {
-            await RunServiceAsync(project, chatGptEndpoints, background, ct);
+            await RunServiceAsync(project, background, ct);
             return;
         }
         var stderr = Console.Error;
         using var log = new StreamWriter(new FileStream(project.DaemonLog, FileMode.Create, FileAccess.Write, FileShare.Read))
             { AutoFlush = true };
         Console.SetError(log);
-        try { await RunServiceAsync(project, chatGptEndpoints, background, ct); }
+        try { await RunServiceAsync(project, background, ct); }
         catch (Exception ex) { Console.Error.WriteLine(ex); throw; }
         finally { Console.SetError(stderr); }
     }
 
-    private static async Task RunServiceAsync(Project project, ChatGptEndpoints? chatGptEndpoints, bool background,
+    private static async Task RunServiceAsync(Project project, bool background,
         CancellationToken ct)
     {
         using var startup = TelemetryTrace.Start("startup");
         var stage = startup?.Stamp() ?? 0;
         var configTime = File.GetLastWriteTimeUtc(project.ConfigPath);
         var config = Config.Load(project);
+        var binding = HttpSearch.ReadBinding(config.Http);
         startup?.Phase("config", stage);
         using var http = new HttpClient(new SocketsHttpHandler
         {
@@ -47,25 +48,38 @@ internal static class Daemon
         startup?.Phase("sqlite_open", stage);
         var embeddings = new Embeddings(http, config.Embedding);
         var queryEmbeddings = new QueryEmbeddings(embeddings, config.Embedding);
-        var endpoints = chatGptEndpoints ?? ChatGptEndpoints.Official;
-        using var summaries = new Summaries(project, config, store,
-            new ChatGptSummary(http, new ChatGptOAuth(project, http, endpoints), endpoints));
         stage = startup?.Stamp() ?? 0;
         using var indexer = new Indexer(project, config.Index, store, embeddings);
         startup?.Phase("watcher", stage);
-        var idle = background ? TimeSpan.FromSeconds(config.Daemon.IdleSeconds) : Timeout.InfiniteTimeSpan;
+        var idleTimeout = background && config.Daemon.IdleSeconds > 0
+            ? TimeSpan.FromSeconds(config.Daemon.IdleSeconds) : Timeout.InfiniteTimeSpan;
         using var indexing = new CancellationTokenSource();
         using var reload = new CancellationTokenSource();
+        using var accepting = CancellationTokenSource.CreateLinkedTokenSource(ct, reload.Token);
+        await using var idle = new IdleDeadline(idleTimeout, accepting);
         var drained = false;
         try
         {
             stage = startup?.Stamp() ?? 0;
-            var service = Ipc.ServeAsync(project, DispatchAsync, idle, ct, reload.Token);
+            using var web = binding is null ? null : await HttpSearch.StartAsync(binding, DispatchAsync, idle, ct);
+            var service = Ipc.ServeAsync(project, DispatchAsync, idle, ct, accepting.Token);
+            idle.Arm();
             startup?.Phase("listener", stage);
             if (!service.IsFaulted)
                 startup?.Complete();
             startup?.Dispose();
-            await service;
+            if (web is null)
+                await service;
+            else
+            {
+                var webDrain = HttpSearch.DrainAsync(web, accepting.Token);
+                try { await service; }
+                finally
+                {
+                    await accepting.CancelAsync();
+                    await webDrain;
+                }
+            }
             drained = true;
         }
         finally
@@ -98,15 +112,11 @@ internal static class Daemon
                 {
                     "status" => Reply.From(indexer.Status(), Wire.Default.DaemonStatus),
                     "search" => await SearchAsync(request, trace, token),
-                    "summary" when !string.IsNullOrWhiteSpace(request.Path) => await SummaryAsync(request, trace, token),
-                    "summary" => Reply.Fail("invalid_request", "summary requires a path."),
                     _ => Reply.Fail("unknown_method", $"Unknown method: {request.Method}")
                 };
             }
             catch (ArgumentException ex) { return Reply.Fail("invalid_request", ex.Message); }
             catch (FileNotFoundException ex) { return Reply.Fail("not_found", ex.Message); }
-            catch (ChatGptException ex) { return Reply.Fail(ex.Code, ex.Message); }
-            catch (HttpRequestException ex) when (request.Method == "summary") { return Reply.Fail("chatgpt_request_failed", ex.Message); }
             catch (HttpRequestException ex) { return Reply.Fail("embedding_failed", ex.Message); }
             catch (OperationCanceledException) when (!token.IsCancellationRequested)
             {
@@ -119,22 +129,9 @@ internal static class Daemon
             }
         }
 
-        async Task<Reply> SummaryAsync(Request request, TelemetryTrace? trace, CancellationToken token)
-        {
-            var started = trace?.Stamp() ?? 0;
-            try
-            {
-                var result = await summaries.GetAsync(request.Path!, request.CacheOnly, token, trace);
-                if (trace is not null)
-                    trace.SummaryCache = result.Cache;
-                return Reply.From(result, Wire.Default.SummaryReply);
-            }
-            finally { trace?.Phase("summary", started); }
-        }
-
         async Task<Reply> SearchAsync(Request request, TelemetryTrace? trace, CancellationToken token)
         {
-            var k = request.TopK ?? 10;
+            var k = request.TopK ?? config.Search.TopK;
             var consistency = request.Consistency ?? config.Search.Consistency;
             if (k is < 1 or > 100 || request.Mode is not (null or "exact" or "ann")
                 || consistency is not ("fresh" or "snapshot")

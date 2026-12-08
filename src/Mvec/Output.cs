@@ -8,7 +8,8 @@ namespace Mvec;
 internal enum OutputFormat { Auto, Text, Compact, Json }
 internal enum ColorMode { Auto, Always, Never }
 
-internal sealed partial class Output(TextWriter writer, bool compact, bool color, bool scoreInCompact = false)
+internal sealed partial class Output(TextWriter writer, bool compact, bool color, bool scoreInCompact = false,
+    bool chunks = false)
 {
     public static OutputFormat ParseFormat(string value) => value switch
     {
@@ -26,7 +27,7 @@ internal sealed partial class Output(TextWriter writer, bool compact, bool color
         _ => throw new ArgumentException("Expected --color auto, always or never.")
     };
 
-    public static void WriteCli(string method, Reply reply, OutputFormat format, ColorMode colors)
+    public static void WriteCli(string method, Reply reply, OutputFormat format, ColorMode colors, bool chunks = false)
     {
         var redirected = Console.IsOutputRedirected;
         if (format == OutputFormat.Json || (format == OutputFormat.Auto && redirected))
@@ -40,7 +41,7 @@ internal sealed partial class Output(TextWriter writer, bool compact, bool color
         var color = format != OutputFormat.Compact && CanColor(colors, redirected, reply.Ok);
         var terminalSearch = format == OutputFormat.Auto && method == "search";
         var compact = format == OutputFormat.Compact || terminalSearch;
-        new Output(writer, compact, color, scoreInCompact: terminalSearch).Write(method, reply);
+        new Output(writer, compact, color, scoreInCompact: terminalSearch, chunks: chunks).Write(method, reply);
     }
 
     public void Write(string method, Reply reply)
@@ -56,7 +57,6 @@ internal sealed partial class Output(TextWriter writer, bool compact, bool color
         {
             case "search": Search(result.Deserialize(Wire.Default.SearchReply)!); break;
             case "status": Status(result.Deserialize(Wire.Default.DaemonStatus)!); break;
-            case "summary": Summary(result.Deserialize(Wire.Default.SummaryReply)!); break;
         }
     }
 
@@ -88,6 +88,15 @@ internal sealed partial class Output(TextWriter writer, bool compact, bool color
             }
 
             writer.WriteLine(FormattableString.Invariant($"  {i + 1}. {heading}"));
+            if (chunks)
+            {
+                writer.Write(Clean(hit.Chunk, multiline: true));
+                if (!hit.Chunk.EndsWith('\n') && !hit.Chunk.EndsWith('\r'))
+                    writer.WriteLine();
+                if (i + 1 < result.Hits.Length)
+                    writer.WriteLine();
+                continue;
+            }
             writer.WriteLine("     " + Preview(hit.Chunk));
         }
     }
@@ -101,20 +110,6 @@ internal sealed partial class Output(TextWriter writer, bool compact, bool color
             writer.WriteLine(FormattableString.Invariant($"{status.PendingPaths} paths queued"));
         if (status.LastError is { } error)
             writer.WriteLine($"{Paint("1;33", "Last error")}: {Clean(error, multiline: true)}");
-    }
-
-    private void Summary(SummaryReply result)
-    {
-        if (!compact || result.Summary is null || result.Cache is "small_change" or "superseded")
-            writer.WriteLine($"{Paint("1;36", Clean(result.Path))} · {result.Cache}");
-        if (result.Summary is { } summary)
-        {
-            if (!compact)
-                writer.WriteLine();
-            writer.WriteLine(Clean(summary, multiline: true).TrimEnd());
-        }
-        else
-            writer.WriteLine("No cached summary.");
     }
 
     private string Paint(string sgr, string value) => color ? $"\u001b[{sgr}m{value}\u001b[0m" : value;

@@ -15,7 +15,6 @@ import select
 import shutil
 import signal
 import socket
-import sqlite3
 import statistics
 import struct
 import subprocess
@@ -45,7 +44,7 @@ DEFAULT_CASES = (
     "warm_cli", "warm_mcp_distinct", "warm_mcp_repeat", "warm_mcp_parallel", "pipeline_mcp_distinct",
     "cold_query_mcp_parallel", "edit_then_search", "burst_edits_then_search",
     "large_exact", "large_ann", "large_flat_exact", "compact_cli_top100",
-    "compact_mcp_top100", "summary_cache_only", "summary_cache_hit",
+    "compact_mcp_top100",
 )
 CASES = (*DEFAULT_CASES, "retired_cache_churn", "agent_session")
 TUNABLES = frozenset({
@@ -381,10 +380,6 @@ probe = 0.1
 candidates = 4
 [index]
 reconcile_seconds = 3600
-[summary]
-enabled = true
-model = "fixture"
-max_chars = 131072
 """
     for path, value in variant.settings.items():
         section, _, key = path.partition(".")
@@ -637,10 +632,6 @@ def warm_metrics(instance: Project, options: Options, server: LoopbackProvider,
                             return peer.search(query)
                         jobs.append(job)
                 cases[name] = measure(server, jobs, parallelism=options.concurrency)
-        if "summary_cache_only" in options.cases:
-            cases["summary_cache_only"] = measure(server, [
-                lambda: mcp.tool("mvec_summary", {"path": fixture_path(0), "cache_only": True})
-            ] * options.samples)
 
 
 def changes(instance: Project, options: Options, server: LoopbackProvider, many: bool) -> Sample:
@@ -707,33 +698,6 @@ def measure_retired_churn(instance: Project, options: Options,
     return sample, footprint
 
 
-def measure_summary_hit(instance: Project, options: Options, server: LoopbackProvider) -> Sample:
-    source = "\n".join(fixture_text(index) for index in range(90))
-    summary = "Lowers compiler graphs into materialized operands before sealing blocks. " * 14
-    filename = "backend.cs"
-    payload = source.encode()
-    (instance.root / filename).write_bytes(payload)
-    instance.run("status")
-    instance.stop()
-    profile = hashlib.sha256(b"chatgpt-responses/v1\nfixture").hexdigest()
-    version = hashlib.sha256(payload).hexdigest()
-    with sqlite3.connect(instance.state / "index.db") as db:
-        db.execute("INSERT INTO summaries VALUES (?, ?, ?, ?)", (profile, version, source, summary))
-        db.execute("INSERT INTO summary_paths VALUES (?, ?, ?)", (profile, filename, version))
-    db.close()
-    with ExitStack() as stack:
-        mcp = mcp_client(stack, instance)
-
-        def exact_hit() -> Json:
-            response = mcp.tool("mvec_summary", {"path": filename, "cache_only": True})
-            require(response["cache"] == "exact" and response["summary_hash"] == version
-                    and response["summary"] == summary, "Expected the seeded summary version")
-            return response
-
-        exact_hit()
-        return measure(server, [exact_hit] * options.samples)
-
-
 def measure_agent_session(variant: Variant, base: Path, server: LoopbackProvider,
                           options: Options, real: dict[str, bytes]) -> Sample:
     def one(case: int) -> Sample:
@@ -779,7 +743,7 @@ def measure_variant(variant: Variant, base: Path, server: LoopbackProvider, opti
     ann_cases = {"large_exact", "large_ann"}
     flat_cases = {"large_flat_exact", "compact_cli_top100", "compact_mcp_top100"}
     warm_cases = set(DEFAULT_CASES) - {
-        "cli_startup", "cold_cli", "reopen_cli", "reopen_after_edits_cli", "summary_cache_hit"
+        "cli_startup", "cold_cli", "reopen_cli", "reopen_after_edits_cli"
     } - ann_cases - flat_cases
     if "cli_startup" in options.cases:
         def startup() -> Json:
@@ -891,9 +855,6 @@ def measure_variant(variant: Variant, base: Path, server: LoopbackProvider, opti
             samples["retired_cache_churn"], footprints["retired_cache_churn"] = measure_retired_churn(
                 instance, options, server
             )
-    if "summary_cache_hit" in options.cases:
-        with project(variant, base / "s", server, options, 0, {}) as instance:
-            samples["summary_cache_hit"] = measure_summary_hit(instance, options, server)
     if "agent_session" in options.cases:
         samples["agent_session"] = measure_agent_session(variant, base, server, options, real)
     return {

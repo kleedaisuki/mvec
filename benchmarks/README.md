@@ -83,11 +83,6 @@ example, compare sequential and concurrent document requests under fixed RTT
 by setting `serial:embedding.document_parallelism=1` on one candidate label,
 or isolate query/index overlap with `serial:search.overlap_query=false`.
 
-The linked-summary case pre-seeds a valid cached summary offline, then
-checks the exact document hash and cached response on every measured MCP
-call. The separate cache-only miss checks the cheaper status path. Neither
-case represents the latency of generating an uncached remote summary.
-
 The optional `agent_session` case includes cold MCP startup, cold search, a
 single-pipe burst of eight separate questions, two revisits to those same
 questions, a burst edit, a search verifying the last version, and a mix of

@@ -83,10 +83,8 @@ internal static class Ipc
     }
 
     public static async Task ServeAsync(Project project, Func<Request, TelemetryTrace?, CancellationToken, Task<Reply>> dispatch,
-        TimeSpan idleTimeout, CancellationToken ct, CancellationToken reload)
+        IdleDeadline idle, CancellationToken ct, CancellationToken accepting)
     {
-        using var accepting = CancellationTokenSource.CreateLinkedTokenSource(ct, reload);
-        await using var idle = new IdleDeadline(idleTimeout, accepting);
         var clients = new ConcurrentDictionary<Task, byte>();
         try
         {
@@ -105,7 +103,7 @@ internal static class Ipc
                 var pipe = new NamedPipeServerStream(project.Pipe, PipeDirection.InOut,
                     NamedPipeServerStream.MaxAllowedServerInstances, PipeTransmissionMode.Byte,
                     PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
-                try { await pipe.WaitForConnectionAsync(accepting.Token); }
+                try { await pipe.WaitForConnectionAsync(accepting); }
                 catch { pipe.Dispose(); throw; }
                 Add(pipe);
             }
@@ -123,7 +121,7 @@ internal static class Ipc
                     File.SetUnixFileMode(project.Socket, UnixFileMode.UserRead | UnixFileMode.UserWrite);
                 socket.Listen(128);
                 while (!accepting.IsCancellationRequested)
-                    Add(new NetworkStream(await socket.AcceptAsync(accepting.Token), ownsSocket: true));
+                    Add(new NetworkStream(await socket.AcceptAsync(accepting), ownsSocket: true));
             }
             catch (OperationCanceledException) when (accepting.IsCancellationRequested) { }
             finally { File.Delete(project.Socket); }

@@ -11,7 +11,7 @@ if (args.Length != 2)
     throw new ArgumentException("Usage: Mvec.Journey <published mvec> <scratch-directory>");
 await new Journey(Path.GetFullPath(args[0]), Path.GetFullPath(args[1])).RunAsync();
 
-internal sealed class Journey(string executable, string scratch)
+internal sealed partial class Journey(string executable, string scratch)
 {
     private readonly ConcurrentDictionary<string, int> indexed = new();
     private readonly ConcurrentDictionary<string, int> queried = new();
@@ -28,7 +28,7 @@ internal sealed class Journey(string executable, string scratch)
     private const string V2 = "V2GATE transient native lowering emits relocatable machine code from the intermediate representation.";
     private const string V3 = "V3GATE final native lowering translates compiler IR into register-allocated machine code.";
     private const string Offline = "OFFLINE Native lowering for the offline compiler target.";
-    private const string Summary = "The module converts high-level compiler intermediate representation to optimized native code.";
+    private const string ExampleText = "The module converts high-level compiler intermediate representation to optimized native code.";
 
     public async Task RunAsync()
     {
@@ -40,20 +40,22 @@ internal sealed class Journey(string executable, string scratch)
         builder.WebHost.UseUrls("http://127.0.0.1:0");
         await using var api = builder.Build();
         api.MapPost("/embeddings", EmbedAsync);
-        using var chat = new OAuthFixture();
-        chat.Map(api);
         await api.StartAsync();
         var address = api.Services.GetRequiredService<IServer>().Features.Get<IServerAddressesFeature>()!.Addresses.Single();
         endpoint = address + "/embeddings";
-        chat.ListenAt(address);
         try
         {
             await ActivationAsync(Path.Join(working, "auto"));
+            await ForegroundFlushAsync(Path.Join(working, "flush"));
             await DeferredAsync(Path.Join(working, "defer"));
             await PartialDocumentWaveAsync(Path.Join(working, "wave"));
             await ExactAsync(Path.Join(working, "exact"));
             await ApproximateAsync(Path.Join(working, "ann"));
             await QueryCacheAsync(Path.Join(working, "cache"));
+            await WorkspaceDefaultsAsync(Path.Join(working, "defaults"));
+            await CliNavigationAsync(Path.Join(working, "cli"));
+            await DiscoveryAsync(Path.Join(working, "discover"));
+            await TestHttpDaemonAsync(Path.Join(working, "http"));
             await DenseSnapshotsAsync(Path.Join(working, "dense"));
             await MixedAgentsAsync(Path.Join(working, "mixed"));
             await SnapshotRetirementAsync(Path.Join(working, "retire"));
@@ -62,9 +64,8 @@ internal sealed class Journey(string executable, string scratch)
             await BulkActivationAsync(Path.Join(working, "bulk"));
             await RetiredCacheAsync(Path.Join(working, "history"));
             await TraceAsync(Path.Join(working, "trace"));
-            await SummaryAsync(Path.Join(working, "oauth"), chat);
             Check(routerCalls > 0 && voyageCalls > 0 && largestBatch > 1, "both provider adapters and batching exercised");
-            Console.WriteLine("mvec journey passed: auto-start, deferred refresh, shutdown flush, exact and ANN, mixed fresh/snapshot agents, local updates, query deduplication, bounded history, correlated telemetry, restart, isolation, summaries and MCP");
+            Console.WriteLine("mvec journey passed: auto-start, deferred refresh, shutdown flush, exact and ANN, mixed fresh/snapshot agents, local updates, query deduplication, bounded history, correlated telemetry, restart, isolation and MCP");
         }
         finally { Directory.Delete(working, recursive: true); }
     }
@@ -128,11 +129,10 @@ internal sealed class Journey(string executable, string scratch)
         await TestMcpAsync(root);
         await WaitPathsAsync(root, "MCP activation reconciles offline changes", "idle.md", "lowering.md", "offline.md");
 
-        var config = File.ReadAllText(project.ConfigPath);
-        File.WriteAllText(project.ConfigPath, config.Replace("enabled = true", "enabled = false", StringComparison.Ordinal));
-        var disabled = await RunAsync(root, "summary", "lowering.md");
-        Check(disabled.Exit == 1 && Text(Parse(disabled.Out).GetProperty("error"), "message")
-            .StartsWith("Enable [summary]", StringComparison.Ordinal), "the next command picks up configuration changes");
+        File.AppendAllText(project.ConfigPath, "\n[summary]\nenabled = true\n");
+        var upgraded = await CallAsync(root, true, "status");
+        Check(!Complete(upgraded) && Count(upgraded, "files") == 3,
+            "a configuration reload accepts legacy settings and reopens the committed search index");
         await WaitForIdleExitAsync(project);
         Check(indexed[coldText] == 1, "reopening the index does not re-embed unchanged documents");
 
@@ -170,11 +170,10 @@ internal sealed class Journey(string executable, string scratch)
         await WaitAsync(project, "intermediate edit queued", HasPending);
         Write(project, "burst.md", final);
         await Task.Delay(TimeSpan.FromMilliseconds(1200));
-        var summary = await CallAsync(project, true, "summary", "burst.md", "--cache-only");
         var pending = await CallAsync(project, true, "status");
-        Check(Text(summary, "cache") == "miss" && !Busy(pending) && HasPending(pending)
+        Check(!Busy(pending) && HasPending(pending)
             && !indexed.ContainsKey(interim) && !indexed.ContainsKey(final),
-            "watcher notifications, elapsed reconciliation interval, status and summary do not embed edits");
+            "watcher notifications, elapsed reconciliation interval, and status do not embed edits");
         Check(ChunkAt(await SearchAsync(project, final, 1), "burst.md") == final
             && indexed[final] == 1 && !indexed.ContainsKey(interim), "search embeds only the final saved version of a burst");
         var reads = await Task.WhenAll(Enumerable.Range(0, 6).Select(_ => SearchAsync(project, final, 1)));
@@ -221,7 +220,7 @@ internal sealed class Journey(string executable, string scratch)
         Directory.CreateDirectory(Path.Join(project, "src"));
         Write(project, "src/lower.md", Initial);
         Write(project, "src/duplicate.md", Initial);
-        Write(project, "docs.txt", new string('x', 127) + "\n" + Summary);
+        Write(project, "docs.txt", new string('x', 127) + "\n" + ExampleText);
         Write(project, "secrets.env", "Not part of the semantic index");
         File.WriteAllBytes(Path.Join(project, "binary.dat"), [0, 1, 2]);
         await using (var daemon = await StartDaemonAsync(project))
@@ -234,8 +233,8 @@ internal sealed class Journey(string executable, string scratch)
             Check(Complete(stable) && Count(stable, "files") == 3 && Count(stable, "chunks") == 4
                 && Count(stable, "vectors") == 3 && indexed[Initial] == 1, "search commits the initial scan and reuses duplicate content");
             Check(Hits(initial).Length == 2 && Hits(initial).All(h => Text(h, "chunk") == Initial), "top-k keeps duplicate files");
-            var located = Hits(await SearchAsync(project, Summary, 3)).Single(h => Text(h, "path") == "docs.txt");
-            Check(Text(located, "chunk") == Summary && Count(located, "start_line") == 2
+            var located = Hits(await SearchAsync(project, ExampleText, 3)).Single(h => Text(h, "path") == "docs.txt");
+            Check(Text(located, "chunk") == ExampleText && Count(located, "start_line") == 2
                 && Count(located, "start_offset") == 128, "result offsets and lines refer to original content");
             await OutputAsync(project);
 
@@ -244,7 +243,7 @@ internal sealed class Journey(string executable, string scratch)
             {
                 Write(project, "src/lower.md", V2);
                 await WaitAsync(project, "in-flight test edit queued", HasPending);
-                var updating = SearchAsync(project, V2, 3);
+                var updating = SearchAsync(project, Initial, 3);
                 await a.Arrived.Task.WaitAsync(TimeSpan.FromSeconds(25));
                 Write(project, "src/lower.md", V3);
                 a.Release();
@@ -266,11 +265,6 @@ internal sealed class Journey(string executable, string scratch)
             Check(Count(afterDelete, "files") == 2 && Count(afterDelete, "vectors") == 3,
                 "search removes paths deleted since the last refresh");
 
-            var miss = await CallAsync(project, true, "summary", "docs.txt", "--cache-only");
-            Check(Text(miss, "cache") == "miss", "cache-only summary works without a ChatGPT login");
-            var denial = await RunAsync(project, "summary", "docs.txt");
-            Check(denial.Exit == 1 && Text(Parse(denial.Out).GetProperty("error"), "code") == "chatgpt_sign_in_required",
-                "the published daemon reports a missing OAuth session without spawning a program");
             await TestMcpAsync(project);
             await TestMcpAsync(project, compact: true);
         }
@@ -289,65 +283,6 @@ internal sealed class Journey(string executable, string scratch)
         var refreshed = await waiting;
         Check(ChunkAt(refreshed, "moved/lower.md") == V3 && ChunkAt(refreshed, "offline.md") == Offline
             && ChunkAt(refreshed, "docs.txt") is null, "restart reconciliation preserves unchanged data and applies offline edits");
-    }
-
-    private async Task SummaryAsync(string projectPath, OAuthFixture fixture)
-    {
-        const string revised = "A new optimizer repairs invalid branches and simplifies control flow.";
-        await InitAsync(projectPath, "openrouter", "exact");
-        Write(projectPath, "summary.txt", Summary);
-        var project = new Project(projectPath);
-        using var http = new HttpClient();
-        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(45));
-        var ct = timeout.Token;
-        var oauth = new ChatGptOAuth(project, http, fixture.Endpoints);
-        await fixture.SignInAsync(oauth, ct);
-        using (var stop = CancellationTokenSource.CreateLinkedTokenSource(ct))
-        {
-            var daemon = Daemon.RunAsync(project, stop.Token, fixture.Endpoints);
-            try
-            {
-                var existingEmbeddings = indexed.GetValueOrDefault(Summary);
-                var before = await CallAsync(projectPath, true, "status");
-                Check(!Complete(before) && Count(before, "files") == 0, "summary fixture starts with a deferred index");
-                Check(fixture.Summaries == 0 && fixture.Refreshes == 0, "file indexing doesn't use the ChatGPT session");
-                var fresh = await CallAsync(projectPath, true, "summary", "summary.txt");
-                var cached = await CallAsync(projectPath, true, "summary", "summary.txt");
-                Check(Text(fresh, "cache") == "generated" && Text(fresh, "summary") == "A concise OAuth summary."
-                    && Text(cached, "cache") == "exact" && fixture.Summaries == 1 && fixture.Refreshes == 1,
-                    "configured model uses a refreshed OAuth credential and only a completed stream is cached");
-                Write(projectPath, "copied-summary.txt", Summary);
-                var copied = await CallAsync(projectPath, true, "summary", "copied-summary.txt", "--cache-only");
-                Write(projectPath, "copied-summary.txt", Summary + "!");
-                var copiedMinor = await CallAsync(projectPath, true, "summary", "copied-summary.txt", "--cache-only");
-                Check(Text(copied, "cache") == "exact" && Text(copiedMinor, "cache") == "small_change"
-                    && fixture.Summaries == 1, "an exact content hit at a new path establishes the baseline for later edits");
-                File.Delete(Path.Join(projectPath, "copied-summary.txt"));
-                Write(projectPath, "summary.txt", Summary + "!");
-                var minor = await CallAsync(projectPath, true, "summary", "summary.txt");
-                Check(Text(minor, "cache") == "small_change" && Text(minor, "summary_hash") != Text(minor, "document_hash")
-                    && fixture.Summaries == 1, "small edit reuses a versioned summary");
-                Write(projectPath, "summary.txt", revised);
-                fixture.Interrupt = true;
-                var interrupted = await RunAsync(projectPath, "summary", "summary.txt");
-                Check(interrupted.Exit == 1 && Text(await CallAsync(projectPath, true, "summary", "summary.txt", "--cache-only"), "cache") == "miss",
-                    "partial Responses streams never form cache entries");
-                fixture.Interrupt = false;
-                var major = await CallAsync(projectPath, true, "summary", "summary.txt");
-                Check(Text(major, "cache") == "generated" && fixture.Summaries == 3, "large edit regenerates only on request");
-                Check(indexed.GetValueOrDefault(Summary) == existingEmbeddings && !indexed.ContainsKey(revised),
-                    "summary generation and status never send document embeddings");
-                Check((await oauth.ModelsAsync(ct)).Single().Slug == OAuthFixture.Model, "account-specific list uses the same authorization");
-                Check(await oauth.SignOutAsync(ct) && fixture.Revocations == 1, "logout revokes the rotated token");
-            }
-            finally { await stop.CancelAsync(); await daemon; }
-        }
-        await using var restarted = await StartDaemonAsync(projectPath);
-        var persisted = await CallAsync(projectPath, true, "status");
-        Check(Count(persisted, "files") == 1 && !Complete(persisted) && indexed[revised] == 1,
-            "graceful foreground cancellation persisted the final document without a search");
-        var restart = await CallAsync(projectPath, true, "summary", "summary.txt");
-        Check(Text(restart, "cache") == "exact" && fixture.Summaries == 3, "summary stays cached after restart and logout");
     }
 
     private async Task ApproximateAsync(string project)
@@ -807,10 +742,6 @@ internal sealed class Journey(string executable, string scratch)
             chunk_chars = 128
             reconcile_seconds = {{reconcileSeconds}}
             retired_cache_bytes = {{retiredCacheBytes}}
-
-            [summary]
-            enabled = true
-            model = "{{OAuthFixture.Model}}"
             """);
     }
 
@@ -953,10 +884,8 @@ internal sealed class Journey(string executable, string scratch)
             "color marks the location, not the entire response");
 
         var status = await RunAsync(project, "status", "--format", "text");
-        var summary = await RunAsync(project, "summary", "docs.txt", "--cache-only", "--format", "text");
-        Check(status.Exit == 0 && status.Out.Contains("Index · ready · exact", StringComparison.Ordinal)
-            && summary.Exit == 0 && summary.Out.Contains("No cached summary.", StringComparison.Ordinal),
-            "status and cached summary are readable outside JSON");
+        Check(status.Exit == 0 && status.Out.Contains("Index · ready · exact", StringComparison.Ordinal),
+            "status is readable outside JSON");
     }
 
     private async Task TestMcpAsync(string project, bool compact = false, string? consistency = null)
@@ -966,6 +895,11 @@ internal sealed class Journey(string executable, string scratch)
         Check(Text(Parse((await child.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(10)))!)
             .GetProperty("result"), "protocolVersion") == "2025-11-25", "MCP handshake");
         await child.StandardInput.WriteLineAsync("""{"jsonrpc":"2.0","method":"notifications/initialized"}""");
+        await child.StandardInput.WriteLineAsync("""{"jsonrpc":"2.0","id":0,"method":"tools/list"}""");
+        var tools = Parse((await child.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(10)))!)
+            .GetProperty("result").GetProperty("tools").EnumerateArray().Select(tool => Text(tool, "name"));
+        Check(tools.SequenceEqual(["mvec_search", "mvec_status"]),
+            "MCP advertises the supported tools in one JSON-RPC line");
         await child.StandardInput.WriteLineAsync(consistency is null
             ? """{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mvec_search","arguments":{"query":"native lowering","top_k":1}}}"""
             : $$$$"""{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mvec_search","arguments":{"query":"native lowering","top_k":1,"consistency":"{{{{consistency}}}}"}}}""");

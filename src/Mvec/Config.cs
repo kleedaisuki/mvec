@@ -10,10 +10,10 @@ namespace Mvec;
 internal sealed class Config
 {
     [TomlPropertyName("daemon")] public DaemonConfig Daemon { get; set; } = new();
+    [TomlPropertyName("http")] public HttpConfig Http { get; set; } = new();
     [TomlPropertyName("embedding")] public EmbeddingConfig Embedding { get; set; } = new();
     [TomlPropertyName("search")] public SearchConfig Search { get; set; } = new();
     [TomlPropertyName("index")] public IndexConfig Index { get; set; } = new();
-    [TomlPropertyName("summary")] public SummaryConfig Summary { get; set; } = new();
 
     public static Config Load(Project project)
     {
@@ -22,8 +22,9 @@ internal sealed class Config
         var e = config.Embedding;
         if (e.Provider is not ("openrouter" or "voyage") || string.IsNullOrWhiteSpace(e.Model)
             || e.Dimensions is < 1 or > 16384 || e.BatchSize is < 1 or > 128
-            || e.QueryCacheEntries is < 0 or > 4096 || e.DocumentParallelism is < 1 or > 8)
-            throw new InvalidDataException("Invalid [embedding] provider, model, dimensions, batch_size, query_cache_entries or document_parallelism.");
+            || e.QueryCacheEntries is < 0 or > 4096 || e.DocumentParallelism is < 1 or > 8
+            || e.QueryCacheBytes is < 0 or > 268_435_456 || e.QueryCacheSeconds is < 0 or > 86400)
+            throw new InvalidDataException("Invalid [embedding] provider, model, dimensions, batch size, parallelism or query cache settings.");
         if (e.Url.Scheme is not ("http" or "https") || (e.Url.Scheme == "http" && !e.Url.IsLoopback)
             || (e.Provider == "openrouter" && string.IsNullOrWhiteSpace(e.Route)))
             throw new InvalidDataException("Use an HTTPS embedding endpoint (HTTP is allowed on loopback); OpenRouter requires a route.");
@@ -33,22 +34,26 @@ internal sealed class Config
             throw new InvalidDataException("Distinct [embedding].query_model is supported only within the Voyage 4 space.");
         var s = config.Search;
         if (s.Mode is not ("exact" or "ann") || s.Consistency is not ("fresh" or "snapshot") || s.TrainMinVectors is < 16 or > 100_000
-            || !(s.Probe > 0 && s.Probe <= 1) || s.Candidates is < 1 or > 32 || s.MmapBytes is < 0 or > 268_435_456)
-            throw new InvalidDataException("Invalid [search] mode, consistency, train_min_vectors, probe, candidates or mmap_bytes.");
+            || !(s.Probe > 0 && s.Probe <= 1) || s.Candidates is < 1 or > 32 || s.MmapBytes is < 0 or > 268_435_456
+            || s.TopK is < 1 or > 100 || s.ReaderParallelism is < 0 or > 32)
+            throw new InvalidDataException("Invalid [search] mode, consistency, top_k, train_min_vectors, probe, candidates, reader_parallelism or mmap_bytes.");
         var i = config.Index;
         if (i.ChunkChars is < 128 or > 16000 || i.MaxFileBytes is < 128 or > 134_217_728
             || i.ReconcileSeconds is < 1 or > 86400 || i.RetiredCacheBytes is < 0 or > 1_073_741_824
             || i.Chunking is not ("line" or "stable"))
             throw new InvalidDataException("Invalid [index] chunk_chars, chunking, max_file_bytes, reconcile_seconds or retired_cache_bytes.");
-        if (string.IsNullOrWhiteSpace(config.Summary.Model) || config.Summary.MaxChars is < 128 or > 1_000_000
-            || !(config.Summary.ChangeThreshold >= 0 && config.Summary.ChangeThreshold <= 1))
-            throw new InvalidDataException("Invalid [summary] model, max_chars or change_threshold.");
-        if (config.Daemon.IdleSeconds is < 1 or > 86400)
-            throw new InvalidDataException("[daemon].idle_seconds must be between 1 and 86400.");
+        if (config.Daemon.IdleSeconds is < 0 or > 86400)
+            throw new InvalidDataException("[daemon].idle_seconds must be between 0 and 86400 (0 keeps the daemon running).");
         return config;
     }
 
     public const string Template = """
+        # [daemon]
+        # idle_seconds = 900 # 0 keeps the background daemon running.
+
+        # [http]
+        # listen = "127.0.0.1:8765"
+
         [embedding]
         provider = "openrouter"
         model = "mongodb/voyage-code-4"
@@ -56,30 +61,37 @@ internal sealed class Config
         route = "voyageai"
         batch_size = 32
         document_parallelism = 4
+        query_cache_entries = 128
+        query_cache_bytes = 2097152
+        query_cache_seconds = 300
 
         [search]
         mode = "exact"
+        consistency = "fresh"
+        top_k = 10
+        reader_parallelism = 0 # Automatic, capped at four readers.
         train_min_vectors = 5000
         probe = 0.10
         candidates = 4
 
         [index]
+        respect_ignore_files = true
         chunk_chars = 1800
         max_file_bytes = 2097152
         reconcile_seconds = 300
         exclude = []
-
-        [summary]
-        enabled = false
-        model = "gpt-6.1-sol"
-        change_threshold = 0.15
-        max_chars = 80000
         """;
 }
 
 internal sealed class DaemonConfig
 {
     [TomlPropertyName("idle_seconds")] public int IdleSeconds { get; set; } = 15 * 60;
+}
+
+internal sealed class HttpConfig
+{
+    [TomlPropertyName("listen")] public string? Listen { get; set; }
+    [TomlPropertyName("token_env")] public string? TokenEnv { get; set; }
 }
 
 internal sealed class EmbeddingConfig
@@ -94,6 +106,8 @@ internal sealed class EmbeddingConfig
     [TomlPropertyName("batch_size")] public int BatchSize { get; set; } = 32;
     [TomlPropertyName("document_parallelism")] public int DocumentParallelism { get; set; } = 4;
     [TomlPropertyName("query_cache_entries")] public int QueryCacheEntries { get; set; } = 128;
+    [TomlPropertyName("query_cache_bytes")] public int QueryCacheBytes { get; set; } = 2 * 1024 * 1024;
+    [TomlPropertyName("query_cache_seconds")] public int QueryCacheSeconds { get; set; } = 300;
     [TomlPropertyName("endpoint")] public string? Endpoint { get; set; }
     [TomlPropertyName("key_env")] public string? KeyEnv { get; set; }
 
@@ -120,6 +134,8 @@ internal sealed class SearchConfig
 {
     [TomlPropertyName("mode")] public string Mode { get; set; } = "exact";
     [TomlPropertyName("consistency")] public string Consistency { get; set; } = "fresh";
+    [TomlPropertyName("top_k")] public int TopK { get; set; } = 10;
+    [TomlPropertyName("reader_parallelism")] public int ReaderParallelism { get; set; }
     [TomlPropertyName("train_min_vectors")] public int TrainMinVectors { get; set; } = 5000;
     [TomlPropertyName("probe")] public double Probe { get; set; } = .10;
     [TomlPropertyName("candidates")] public int Candidates { get; set; } = 4;
@@ -129,22 +145,13 @@ internal sealed class SearchConfig
 
 internal sealed class IndexConfig
 {
+    [TomlPropertyName("respect_ignore_files")] public bool RespectIgnoreFiles { get; set; }
     [TomlPropertyName("chunk_chars")] public int ChunkChars { get; set; } = 1800;
     [TomlPropertyName("chunking")] public string Chunking { get; set; } = "line";
     [TomlPropertyName("max_file_bytes")] public int MaxFileBytes { get; set; } = 2 * 1024 * 1024;
     [TomlPropertyName("reconcile_seconds")] public int ReconcileSeconds { get; set; } = 300;
     [TomlPropertyName("retired_cache_bytes")] public long RetiredCacheBytes { get; set; } = 8 * 1024 * 1024;
     [TomlPropertyName("exclude")] public string[] Exclude { get; set; } = [];
-}
-
-internal sealed class SummaryConfig
-{
-    [TomlPropertyName("enabled")] public bool Enabled { get; set; }
-    [TomlPropertyName("model")] public string Model { get; set; } = "gpt-6.1-sol";
-    [TomlPropertyName("change_threshold")] public double ChangeThreshold { get; set; } = .15;
-    [TomlPropertyName("max_chars")] public int MaxChars { get; set; } = 80_000;
-
-    public string Profile => Hash.OfText($"chatgpt-responses/v1\n{Model}");
 }
 
 [TomlSerializable(typeof(Config))]

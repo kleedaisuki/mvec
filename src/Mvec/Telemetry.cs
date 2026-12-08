@@ -27,7 +27,6 @@ internal sealed class TelemetryTrace : IDisposable
     public string? Method { get; }
     public string? Client { get; }
     public string? QueryOrigin { get; set; }
-    public string? SummaryCache { get; set; }
     public static bool Enabled => !string.IsNullOrEmpty(DirectoryPath) && !Volatile.Read(ref sinkFailed);
 
     private TelemetryTrace(string kind, string? method, string? client, string? requestId)
@@ -44,10 +43,10 @@ internal sealed class TelemetryTrace : IDisposable
 
     public static string? ValidId(string? value) => value is { Length: 32 } && Guid.TryParseExact(value, "N", out _)
         ? value.ToLowerInvariant() : null;
-    public static string? ClientName(string? value) => value is "cli" or "mcp" or "ipc" ? value : null;
+    public static string? ClientName(string? value) => value is "cli" or "mcp" or "ipc" or "http" ? value : null;
 
     private static string NewId() => Guid.NewGuid().ToString("N");
-    private static string? MethodName(string? value) => value is "search" or "summary" or "status" or "shutdown" ? value : null;
+    private static string? MethodName(string? value) => value is "search" or "status" or "shutdown" ? value : null;
 
     public long Stamp() => Stopwatch.GetTimestamp();
 
@@ -79,7 +78,7 @@ internal sealed class TelemetryTrace : IDisposable
     public void Complete(Reply reply) => Complete(reply.Ok ? "ok" : reply.Error?.Code switch
     {
         "invalid_request" or "invalid_json" or "not_found" or "daemon_reloading" or "daemon_unavailable" or "indexing_failed"
-            or "embedding_failed" or "chatgpt_request_failed" or "timeout" or "operation_failed" or "unknown_method"
+            or "embedding_failed" or "timeout" or "operation_failed" or "unknown_method"
             => reply.Error.Code,
         _ => "request_failed"
     });
@@ -93,7 +92,7 @@ internal sealed class TelemetryTrace : IDisposable
             disposed = true;
         }
         Write(new(1, kind, Environment.ProcessId, startedAt, RequestId, RefreshId, Method, Client, outcome,
-            Microseconds(started), phases, counts, QueryOrigin, SummaryCache));
+            Microseconds(started), phases, counts, QueryOrigin));
     }
 
     private static long Microseconds(long from) => Stopwatch.GetElapsedTime(from).Ticks / 10;
@@ -161,8 +160,7 @@ internal sealed record TelemetryEvent(
     long DurationUs,
     Dictionary<string, long>? PhasesUs,
     Dictionary<string, long>? Counts,
-    string? QueryOrigin,
-    string? SummaryCache);
+    string? QueryOrigin);
 
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.SnakeCaseLower,
     DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
