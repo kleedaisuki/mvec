@@ -53,11 +53,12 @@ internal static class HttpSearch
         }
     }
 
-    public static async Task DrainAsync(KestrelServer server, CancellationToken accepting)
+    public static async Task DrainAsync(KestrelServer server, CancellationToken accepting, CancellationToken requests)
     {
         try { await Task.Delay(Timeout.InfiniteTimeSpan, accepting); }
         catch (OperationCanceledException) when (accepting.IsCancellationRequested) { }
-        using var drain = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        using var drain = CancellationTokenSource.CreateLinkedTokenSource(requests);
+        drain.CancelAfter(TimeSpan.FromSeconds(30));
         await server.StopAsync(drain.Token);
     }
 
@@ -98,7 +99,8 @@ internal static class HttpSearch
         public async Task ProcessRequestAsync(IFeatureCollection context)
         {
             idle.Enter();
-            var disconnected = context.Get<IHttpRequestLifetimeFeature>()!.RequestAborted;
+            var connection = context.Get<IHttpRequestLifetimeFeature>()!;
+            var disconnected = connection.RequestAborted;
             try
             {
                 using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(stop, disconnected);
@@ -138,7 +140,11 @@ internal static class HttpSearch
                         break;
                 }
             }
-            catch (OperationCanceledException) when (stop.IsCancellationRequested || disconnected.IsCancellationRequested) { }
+            catch (OperationCanceledException) when (stop.IsCancellationRequested || disconnected.IsCancellationRequested)
+            {
+                if (!disconnected.IsCancellationRequested)
+                    connection.Abort();
+            }
             finally { idle.Leave(); }
         }
 
@@ -188,7 +194,7 @@ internal static class HttpSearch
                     "invalid_request" => 400,
                     "not_found" => 404,
                     "embedding_failed" => 502,
-                    Ipc.Reloading => 503,
+                    Ipc.Reloading or DaemonControl.Stopping => 503,
                     "timeout" => 504,
                     _ => 500
                 };

@@ -6,7 +6,7 @@ internal enum QueryEmbeddingOrigin { Provider, Shared, Cache }
 
 internal readonly record struct QueryEmbedding(byte[] Vector, QueryEmbeddingOrigin Origin);
 
-internal sealed class QueryEmbeddings(Embeddings embeddings, EmbeddingConfig config)
+internal sealed class QueryEmbeddings(Embeddings embeddings, EmbeddingConfig config, CancellationToken lifetimeToken = default)
 {
     private readonly Lock gate = new();
     private readonly Dictionary<string, Task<byte[]>> active = new(StringComparer.Ordinal);
@@ -63,7 +63,7 @@ internal sealed class QueryEmbeddings(Embeddings embeddings, EmbeddingConfig con
         try
         {
             // The daemon's HTTP lifetime owns shared work; individual callers can stop waiting.
-            var result = await FetchAsync(query, CancellationToken.None, request);
+            var result = await FetchAsync(query, lifetimeToken, request);
             lock (gate)
             {
                 var weight = 2 * query.Length + result.Vector.Length;

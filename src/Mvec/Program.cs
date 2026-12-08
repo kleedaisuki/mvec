@@ -69,6 +69,9 @@ internal static partial class Program
             return 0;
         }
 
+        if (args[first] == "daemon" && IsDaemonCommand(args, first + 1))
+            return await RunDaemonCommandAsync(args, first + 1, root, ct);
+
         var command = args[first] is "init" or "serve" or "status" or "search" or "read" or "mcp"
             ? args[first++] : "search";
         using var trace = command is "status" or "search"
@@ -170,7 +173,8 @@ internal static partial class Program
         Usage: mvec QUERY [options]
                mvec <command> [--project DIR] [options]
           init                  Write .mvec/config.toml
-          serve                 Run the project's daemon in the foreground
+          daemon COMMAND        Start, stop, restart, inspect or follow the project's daemon
+          serve                 Alias for daemon foreground
           status                Show daemon and index status
           search QUERY          Search files [--top-k N] [--mode exact|ann|hnsw|auto] [--consistency fresh|snapshot|auto]
           read PATH:START[-END] Print the current file's inclusive line range
@@ -182,6 +186,7 @@ internal static partial class Program
         search/status: --format text|compact|json, --color auto|never|always.
         In a terminal, search shows locations and scores; --format text adds previews.
         Use --chunk to show full indexed chunks, or -- before a reserved word used as a query.
+        For daemon subcommands and logs, run mvec daemon --help.
         Redirected output stays JSON by default.
         mcp: --format compact|json (default json), for tool results only.
         """);

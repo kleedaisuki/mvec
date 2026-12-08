@@ -63,6 +63,16 @@ search: index update + query embedding -> committed SQLite/Vec1 hits
   [`InheritedHandles`](https://github.com/dotnet/runtime/blob/v11.0.0/src/libraries/System.Diagnostics.Process/src/System/Diagnostics/ProcessStartInfo.cs#L249-L292)
   list limits the child to its redirected stdio and leaves the caller's pipe
   flags unchanged. Unix keeps the default inheritance behavior.
+- The project lifecycle CLI uses the local transport and the same two
+  locks. Start, stop and restart serialize with client activation on the
+  launch lock. The shutdown reply is an acknowledgement, while release of
+  the owner lock is the completion barrier. An optional hold suppresses
+  future automatic launches until explicit activation. This works without
+  the service supervisor or its process IDs; keep foreground mode for
+  installations already supervised externally. In that case the supervisor
+  still owns restart policy, as described in
+  [systemd's service documentation](https://freedesktop.org/software/systemd/man/latest/systemd.service.html)
+  and the [USENIX service supervision overview](https://www.usenix.org/system/files/login/articles/login_june_06_jedrzejewski-szmek.pdf).
 - An optional [HTTP listener](http.md) dispatches search and status into the
   same project context as local IPC. It shares the index, query cache, reader
   pool, reload guard and idle accounting; it requires no additional daemon.

@@ -8,7 +8,7 @@ internal sealed class IdleDeadline : IAsyncDisposable
     private readonly TimeSpan timeout;
     private readonly CancellationTokenSource listener;
     private readonly Timer? timer;
-    private long idleSince;
+    private long idleSince = Stopwatch.GetTimestamp();
     private int active;
     private bool retiring;
 
@@ -28,7 +28,8 @@ internal sealed class IdleDeadline : IAsyncDisposable
         lock (sync)
         {
             if (active == 0 && !retiring)
-                Schedule();
+                timer.Change(timeout, Timeout.InfiniteTimeSpan);
+            idleSince = Stopwatch.GetTimestamp();
         }
     }
 
@@ -38,22 +39,19 @@ internal sealed class IdleDeadline : IAsyncDisposable
             lock (sync) active++;
     }
 
-    public void Leave()
+    public void Leave(bool renew = true)
     {
         if (timer is null)
             return;
         lock (sync)
         {
+            if (renew)
+                idleSince = Stopwatch.GetTimestamp();
             if (--active != 0 || retiring)
                 return;
-            Schedule();
+            var remaining = timeout - Stopwatch.GetElapsedTime(idleSince);
+            timer.Change(remaining <= TimeSpan.Zero ? TimeSpan.Zero : remaining, Timeout.InfiniteTimeSpan);
         }
-    }
-
-    private void Schedule()
-    {
-        idleSince = Stopwatch.GetTimestamp();
-        timer!.Change(timeout, Timeout.InfiniteTimeSpan);
     }
 
     private void Expire()

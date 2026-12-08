@@ -15,9 +15,11 @@ address length limit (104 bytes including the NUL on macOS). Commands without
 
 The CLI and MCP adapter activate the background daemon on demand. Clients
 that use IPC directly and need a permanently available endpoint can run
-`mvec serve` or configure `[daemon].idle_seconds = 0` and bootstrap the
-daemon once. A background endpoint can disappear after idle retirement
-or reject a request with `daemon_reloading` before dispatch on a config edit.
+`mvec serve` or configure `[daemon].idle_seconds = 0` and run
+`mvec daemon start` once. A background endpoint can disappear after idle
+retirement or reject a request with `daemon_reloading` before dispatch on a
+config edit. `mvec daemon stop --hold` disables automatic activation by
+CLI and MCP until an explicit start, restart or foreground launch.
 
 Each connection carries one UTF-8 JSON request terminated by a newline and one
 UTF-8 JSON reply terminated by a newline. Open separate connections for concurrent
@@ -105,6 +107,27 @@ native `vec1` build information, `initial_scan_complete`, `busy`,
 scan can still be due with zero pending paths. Status leaves index work
 pending. Search replies instead report the actual algorithm used for that
 request, which can differ from the Vec1 layout.
+
+## Lifecycle control
+
+`mvec daemon status --format json` reports process lifecycle rather than
+index state. It opens only an existing daemon endpoint and distinguishes
+`running`, `starting`, `stopping` and `stopped`. A successful result can
+include the local `pid` and `background` flag. The boolean `auto_start`
+reports the project's automatic activation setting. The existing `status`
+request and its index status reply are unchanged.
+
+The CLI uses `{"method":"daemon_info"}` and
+`{"method":"daemon_stop"}` on the local endpoint. For restart, the CLI
+uses `{"method":"daemon_restart"}` to skip the final update under the
+previous configuration. Both shutdown methods acknowledge the request; the
+CLI then waits for the index lock to become available before reporting
+success or launching the replacement. These methods are absent from HTTP
+and MCP. Older daemons may return `unknown_method`; stop those once using
+their foreground terminal or service manager, then start the upgraded
+binary.
+
+## MCP adapter
 
 MCP uses newline-delimited JSON-RPC stdio with the `2025-11-25` initialize
 handshake and accepts the earlier wire-compatible revisions. Tool calls forward

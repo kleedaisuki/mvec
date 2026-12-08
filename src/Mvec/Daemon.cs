@@ -3,11 +3,13 @@ namespace Mvec;
 internal static class Daemon
 {
     private static readonly TimeSpan FlushBudget = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan RequestDrainBudget = TimeSpan.FromSeconds(10);
 
     public static async Task RunAsync(Project project, CancellationToken ct,
         bool background = false)
     {
-        using var owner = DaemonLock.TryAcquire(project);
+        using var launch = background ? null : await DaemonControl.AcquireLaunchAsync(project, ct);
+        using var owner = await AcquireOwnerAsync(project, ct, retry: !background);
         if (owner is null)
         {
             if (background)
@@ -15,22 +17,50 @@ internal static class Daemon
             throw new IOException($"An mvec daemon already owns the index for {project.Root}.");
         }
 
-        if (!background)
+        try
         {
-            await RunServiceAsync(project, background, ct);
-            return;
+            ClearRetirement(project);
+            if (launch is not null)
+            {
+                await RunServiceAsync(project, background, ct, () =>
+                {
+                    DaemonControl.ClearHold(project);
+                    launch.Dispose();
+                });
+                return;
+            }
+            await RunBackgroundAsync(project, ct);
         }
+        finally { ClearRetirement(project); }
+    }
+
+    private static async ValueTask<FileStream?> AcquireOwnerAsync(Project project, CancellationToken ct, bool retry)
+    {
+        var owner = DaemonLock.TryAcquire(project);
+        if (owner is not null || !retry)
+            return owner;
+        // A read-only lifecycle status probe can briefly hold the free lock.
+        await Task.Delay(20, ct);
+        return DaemonLock.TryAcquire(project);
+    }
+
+    private static async Task RunBackgroundAsync(Project project, CancellationToken ct)
+    {
         var stderr = Console.Error;
-        using var log = new StreamWriter(new FileStream(project.DaemonLog, FileMode.Create, FileAccess.Write, FileShare.Read))
+        using var log = new StreamWriter(new FileStream(project.DaemonLog, FileMode.Create, FileAccess.Write, FileShare.ReadWrite | FileShare.Delete))
             { AutoFlush = true };
         Console.SetError(log);
-        try { await RunServiceAsync(project, background, ct); }
+        try
+        {
+            Log(FormattableString.Invariant($"{DateTimeOffset.UtcNow:O} mvec daemon starting (pid {Environment.ProcessId})"));
+            await RunServiceAsync(project, background: true, ct);
+        }
         catch (Exception ex) { Console.Error.WriteLine(ex); throw; }
         finally { Console.SetError(stderr); }
     }
 
     private static async Task RunServiceAsync(Project project, bool background,
-        CancellationToken ct)
+        CancellationToken ct, Action? ready = null)
     {
         using var startup = TelemetryTrace.Start("startup");
         var stage = startup?.Stamp() ?? 0;
@@ -47,7 +77,8 @@ internal static class Daemon
         using var store = new Store(project, config);
         startup?.Phase("sqlite_open", stage);
         var embeddings = new Embeddings(http, config.Embedding);
-        var queryEmbeddings = new QueryEmbeddings(embeddings, config.Embedding);
+        using var requests = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var queryEmbeddings = new QueryEmbeddings(embeddings, config.Embedding, requests.Token);
         stage = startup?.Stamp() ?? 0;
         using var indexer = new Indexer(project, config.Index, store, embeddings);
         startup?.Phase("watcher", stage);
@@ -55,26 +86,40 @@ internal static class Daemon
             ? TimeSpan.FromSeconds(config.Daemon.IdleSeconds) : Timeout.InfiniteTimeSpan;
         using var indexing = new CancellationTokenSource();
         using var reload = new CancellationTokenSource();
-        using var accepting = CancellationTokenSource.CreateLinkedTokenSource(ct, reload.Token);
+        using var stopping = new CancellationTokenSource();
+        using var accepting = CancellationTokenSource.CreateLinkedTokenSource(ct, reload.Token, stopping.Token);
+        var explicitShutdown = 0;
+        var marked = 0;
+        using var retirement = accepting.Token.Register(MarkRetiring);
         await using var idle = new IdleDeadline(idleTimeout, accepting);
         var drained = false;
         try
         {
             stage = startup?.Stamp() ?? 0;
-            using var web = binding is null ? null : await HttpSearch.StartAsync(binding, DispatchAsync, idle, ct);
-            var service = Ipc.ServeAsync(project, DispatchAsync, idle, ct, accepting.Token);
+            using var web = binding is null ? null : await HttpSearch.StartAsync(binding, DispatchAsync, idle, requests.Token);
+            var service = Ipc.ServeAsync(project, DispatchAsync, idle, requests.Token, accepting.Token, AcknowledgeStop);
+            var webDrain = web is null ? null : HttpSearch.DrainAsync(web, accepting.Token, requests.Token);
             idle.Arm();
             startup?.Phase("listener", stage);
-            if (!service.IsFaulted)
-                startup?.Complete();
-            startup?.Dispose();
-            if (web is null)
-                await service;
-            else
+            try
             {
-                var webDrain = HttpSearch.DrainAsync(web, accepting.Token);
-                try { await service; }
-                finally
+                if (!service.IsFaulted)
+                {
+                    ready?.Invoke();
+                    startup?.Complete();
+                }
+                startup?.Dispose();
+                await service;
+            }
+            finally
+            {
+                if (!service.IsCompleted)
+                {
+                    await requests.CancelAsync();
+                    await accepting.CancelAsync();
+                    await service;
+                }
+                if (webDrain is not null)
                 {
                     await accepting.CancelAsync();
                     await webDrain;
@@ -86,7 +131,7 @@ internal static class Daemon
         {
             using var shutdown = TelemetryTrace.Start("shutdown");
             // A replacement daemon reconciles under the new provider and path exclusions.
-            var flush = drained && !reload.IsCancellationRequested
+            var flush = drained && !reload.IsCancellationRequested && explicitShutdown != 2
                 && File.GetLastWriteTimeUtc(project.ConfigPath) == configTime;
             if (flush)
                 indexing.CancelAfter(FlushBudget);
@@ -95,14 +140,48 @@ internal static class Daemon
             stage = shutdown?.Stamp() ?? 0;
             var failure = await indexer.StopAsync(flush, indexing.Token, shutdown);
             shutdown?.Phase("flush", stage);
-            shutdown?.Complete(!drained ? "service_failed" : !flush ? "config_reload" : indexing.IsCancellationRequested
-                ? "flush_timeout" : failure is not null ? "indexing_failed" : ct.IsCancellationRequested ? "signal" : "idle");
+            var reason = !drained ? "service_failed" : explicitShutdown == 2 ? "restart"
+                : explicitShutdown == 1 ? "stop" : !flush ? "config_reload" : ct.IsCancellationRequested ? "signal" : "idle";
+            var flushResult = !flush ? "skipped" : indexing.IsCancellationRequested ? "timeout" : failure is not null ? "failed" : "ok";
+            if (background || failure is not null)
+                Log(FormattableString.Invariant($"{DateTimeOffset.UtcNow:O} mvec daemon stopped (pid {Environment.ProcessId}; reason {reason}; index flush {flushResult})"));
+            if (explicitShutdown != 0)
+                shutdown?.Count(explicitShutdown == 2 ? "restart_requested" : "stop_requested", 1);
+            shutdown?.Complete(flushResult == "timeout" ? "flush_timeout" : flushResult == "failed" ? "indexing_failed" : reason);
+        }
+
+        void AcknowledgeStop(bool restart)
+        {
+            if (Interlocked.CompareExchange(ref explicitShutdown, restart ? 2 : 1, 0) != 0)
+                return;
+            MarkRetiring();
+            requests.CancelAfter(RequestDrainBudget);
+            stopping.Cancel();
+        }
+
+        void MarkRetiring()
+        {
+            if (Interlocked.Exchange(ref marked, 1) != 0)
+                return;
+            try { DaemonControl.MarkStopping(project); }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                Log($"mvec: could not record daemon stopping state: {ex.Message}");
+            }
         }
 
         async Task<Reply> DispatchAsync(Request request, TelemetryTrace? trace, CancellationToken token)
         {
             try
             {
+                if (request.Method is DaemonControl.Info or DaemonControl.Stop or DaemonControl.Restart)
+                {
+                    var state = request.Method == DaemonControl.Info && !accepting.IsCancellationRequested ? "running" : "stopping";
+                    return Reply.From(new DaemonLifecycle(state, Environment.ProcessId, background, !DaemonControl.IsHeld(project)),
+                        Wire.Default.DaemonLifecycle);
+                }
+                if (stopping.IsCancellationRequested)
+                    return Reply.Fail(DaemonControl.Stopping, "The project daemon is stopping.");
                 if (background && (reload.IsCancellationRequested || File.GetLastWriteTimeUtc(project.ConfigPath) != configTime))
                 {
                     await reload.CancelAsync();
@@ -193,5 +272,20 @@ internal static class Daemon
     {
         try { await query; }
         catch (Exception) { }
+    }
+
+    private static void ClearRetirement(Project project)
+    {
+        try { DaemonControl.ClearStopping(project); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Log($"mvec: could not clear daemon stopping state: {ex.Message}");
+        }
+    }
+
+    private static void Log(string message)
+    {
+        try { Console.Error.WriteLine(message); }
+        catch (IOException) { }
     }
 }

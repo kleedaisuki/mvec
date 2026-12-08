@@ -38,10 +38,16 @@ internal static class Ipc
         Stream connected;
         try { connected = await DaemonClient.ConnectAsync(project, ct); }
         finally { trace?.Phase("connect", started); }
+        return await ExchangeAsync(connected, request, ct, trace);
+    }
+
+    internal static async Task<Reply> ExchangeAsync(Stream connected, Request request, CancellationToken ct,
+        TelemetryTrace? trace = null)
+    {
         await using var stream = connected;
         using var output = new StreamWriter(stream, new UTF8Encoding(false), leaveOpen: true) { AutoFlush = true };
         using var input = new StreamReader(stream, Encoding.UTF8, leaveOpen: true);
-        started = trace?.Stamp() ?? 0;
+        var started = trace?.Stamp() ?? 0;
         try
         {
             await output.WriteLineAsync(JsonSerializer.Serialize(request, Wire.Default.Request).AsMemory(), ct);
@@ -83,7 +89,7 @@ internal static class Ipc
     }
 
     public static async Task ServeAsync(Project project, Func<Request, TelemetryTrace?, CancellationToken, Task<Reply>> dispatch,
-        IdleDeadline idle, CancellationToken ct, CancellationToken accepting)
+        IdleDeadline idle, CancellationToken ct, CancellationToken accepting, Action<bool> acknowledgeStop)
     {
         var clients = new ConcurrentDictionary<Task, byte>();
         try
@@ -134,11 +140,7 @@ internal static class Ipc
         void Add(Stream stream)
         {
             idle.Enter();
-            var handler = Task.Run(async () =>
-            {
-                try { await HandleAsync(stream, dispatch, ct); }
-                finally { idle.Leave(); }
-            });
+            var handler = Task.Run(() => HandleAsync(stream, dispatch, idle, ct, acknowledgeStop));
             clients.TryAdd(handler, 0);
             _ = RemoveAsync(handler);
         }
@@ -151,8 +153,9 @@ internal static class Ipc
     }
 
     private static async Task HandleAsync(Stream stream, Func<Request, TelemetryTrace?, CancellationToken, Task<Reply>> dispatch,
-        CancellationToken ct)
+        IdleDeadline idle, CancellationToken ct, Action<bool> acknowledgeStop)
     {
+        var renewIdle = true;
         await using (stream)
         {
             try
@@ -176,6 +179,7 @@ internal static class Ipc
                     await output.WriteLineAsync(JsonSerializer.Serialize(invalid, Wire.Default.Reply).AsMemory(), ct);
                     return;
                 }
+                renewIdle = request.Method != DaemonControl.Info;
                 using var trace = TelemetryTrace.Start("daemon", request.Method, TelemetryTrace.ClientName(request.Client) ?? "ipc",
                     request.RequestId);
                 try
@@ -185,12 +189,15 @@ internal static class Ipc
                     try { await output.WriteLineAsync(JsonSerializer.Serialize(reply, Wire.Default.Reply).AsMemory(), ct); }
                     finally { trace?.Phase("response_write", started); }
                     trace?.Complete(reply);
+                    if (reply.Ok && request.Method is DaemonControl.Stop or DaemonControl.Restart)
+                        acknowledgeStop(request.Method == DaemonControl.Restart);
                 }
                 catch (IOException) { trace?.Complete("transport_error"); }
                 catch (OperationCanceledException) { trace?.Complete("cancelled"); }
             }
             catch (IOException) { }
             catch (OperationCanceledException) { }
+            finally { idle.Leave(renewIdle); }
         }
     }
 }

@@ -18,7 +18,7 @@ cd /path/to/project
 mvec init
 # Set OPENROUTER_API_KEY in your shell before running index commands.
 mvec "Where is native IR lowering implemented?"
-mvec status
+mvec daemon status
 ```
 
 Run commands from the project (or anywhere with `--project DIR`). The first
@@ -55,20 +55,47 @@ the [adaptive search design](docs/adaptive-search.md),
 [storage workload results](docs/performance-storage-auto.md), and
 [algorithm replay results](docs/performance-dynamic.md).
 
-After 15 minutes without client activity by default, the daemon attempts a
-final update before exiting. Set `[daemon].idle_seconds = 0` to keep an
-on-demand daemon running between requests. For an explicitly supervised
-process, run `mvec serve --project /path/to/project`. Graceful stops give the
-final update a 10-second budget; a replacement reconciles offline changes
-on its first search.
+### Manage the daemon
+
+| Command | Behavior |
+| --- | --- |
+| `mvec daemon start` | Start the project daemon in the background and wait until it accepts requests. Reuse an already running daemon. |
+| `mvec daemon status` | Inspect the daemon without starting it. Reports the lifecycle state and, when available, the PID and whether it is running in the background. Add `--format json` for scripts. |
+| `mvec daemon stop` | Gracefully stop this project's daemon, foreground or background, and wait for it to release the index. Succeeds if already stopped. |
+| `mvec daemon stop --hold` | Stop and keep automatic activation off for this project until an explicit start, restart or foreground launch. |
+| `mvec daemon restart` | Stop the existing daemon and start a background instance using the current configuration. Also starts a stopped daemon. |
+| `mvec daemon logs --lines 50 --follow` | Show the last 50 lines and follow the latest background run's diagnostics. Omit `--follow` for a one-time view. |
+| `mvec daemon foreground` | Run in the terminal, with diagnostics on stderr. Equivalent to `mvec serve`; use it under a service supervisor. |
+
+Each command accepts `--project DIR`. `mvec status` remains the index-status
+command and can activate the daemon, as can search and MCP tool calls.
+`stop` ends the current instance; the next index command can start a new one.
+Use `stop --hold` when other CLI or MCP clients should leave the daemon stopped.
+After upgrading, restart any MCP adapters still running an earlier mvec
+binary so they honor the hold.
+For a service managed by a supervisor, use the supervisor to restart or
+disable it.
+
+The background daemon respects `[daemon].idle_seconds` whether started by
+`daemon start` or activated on demand. The default is 15 minutes without
+client activity; set it to `0` for a persistent background process. A
+graceful stop gives active requests 10 seconds to finish before requesting
+cancellation and gives the final update a separate 10-second budget.
+`stop` reports a timeout if the daemon still owns the index after the
+command's wait deadline. Native work that already holds the index can take
+longer to return; use `daemon status` and `daemon logs` to see the state.
+A restart leaves pending changes for the replacement to reconcile on its
+first search, using the current settings and credentials. A stop after a
+project configuration edit also skips the final update under the
+superseded settings.
 
 The background process inherits the environment of the command that starts
 it. Set embedding credentials in the shell or MCP client's environment
-before the first index command. Diagnostics from the latest background run
-are in `.mvec/daemon.log`. Use `mvec serve` for foreground diagnostics or to
-keep the watcher and local endpoint open between searches. Use local storage:
-only the daemon opens the SQLite database, which uses WAL shared memory.
-Set `MVEC_TELEMETRY_DIR="$PWD/.mvec/telemetry"` before starting the daemon and
+before starting the daemon.
+
+Background diagnostics are in `.mvec/daemon.log`. Use local storage: only the
+daemon opens the SQLite database, which uses WAL shared memory. Set
+`MVEC_TELEMETRY_DIR="$PWD/.mvec/telemetry"` before starting the daemon and
 clients for [local request traces](docs/telemetry.md).
 
 ### Read a result

@@ -25,6 +25,7 @@ internal sealed record DaemonStatus(long Files, long Chunks, long Vectors, strin
 [JsonSerializable(typeof(string[]))]
 [JsonSerializable(typeof(SearchReply))]
 [JsonSerializable(typeof(DaemonStatus))]
+[JsonSerializable(typeof(DaemonLifecycle))]
 [JsonSerializable(typeof(VoyageRequest))]
 [JsonSerializable(typeof(RouterRequest))]
 [JsonSerializable(typeof(EmbeddingResponse))]

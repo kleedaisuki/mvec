@@ -8,12 +8,13 @@ MCP and local IPC. Add this to the project's `.mvec/config.toml`:
 listen = "127.0.0.1:8765"
 ```
 
-Run `mvec serve --project /path/to/project` with the embedding provider
-credentials in its environment, or bootstrap the regular background daemon
-with `mvec status --project /path/to/project`. The latter follows the project's
-idle policy; set `[daemon].idle_seconds = 0` to keep it available between
-requests. Attaching an HTTP client does not start a stopped daemon. A service
-supervisor should run foreground `serve` directly.
+Run `mvec serve --project /path/to/project` for foreground operation, or
+`mvec daemon start --project /path/to/project` for background operation.
+Supply embedding provider credentials in the daemon environment.
+Background operation follows
+the project's idle policy; set `[daemon].idle_seconds = 0` to keep it
+available between requests. Attaching an HTTP client does not start a
+stopped daemon. A service supervisor should run foreground `serve` directly.
 
 ```sh
 curl -fsS http://127.0.0.1:8765/status

@@ -9,24 +9,57 @@ internal static class DaemonClient
     {
         if (await Ipc.TryConnectAsync(project, ct) is { } running)
             return running;
-        if (!File.Exists(project.ConfigPath))
-            throw new IOException("No mvec project configuration. Run mvec init in the project first.");
-
-        using var startup = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        startup.CancelAfter(TimeSpan.FromSeconds(12));
-        FileStream? launch = null;
-        Process? child = null;
-        var retryDelay = 2;
+        if (DaemonControl.IsHeld(project))
+            throw DaemonControl.HeldError(project);
+        RequireConfig(project);
+        using var startup = StartupDeadline(ct);
+        var delay = 2;
         try
         {
             while (true)
             {
-                var token = startup.Token;
-                if (await Ipc.TryConnectAsync(project, token) is { } connected)
+                if (await Ipc.TryConnectAsync(project, startup.Token) is { } connected)
                     return connected;
+                using var launch = DaemonLock.TryAcquire(project, DaemonControl.LaunchLock);
+                if (launch is not null)
+                    return await ConnectLockedAsync(project, explicitStart: false, startup.Token);
+                await Task.Delay(delay, startup.Token);
+                delay = Math.Min(40, delay * 2);
+            }
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+        {
+            throw StartupTimeout(project);
+        }
+    }
+
+    // The caller holds launch.lock until the child owns the index and its listener is accepting.
+    internal static async Task<Stream> StartLockedAsync(Project project, CancellationToken ct)
+    {
+        using var startup = StartupDeadline(ct);
+        try { return await ConnectLockedAsync(project, explicitStart: true, startup.Token); }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { throw StartupTimeout(project); }
+    }
+
+    private static async Task<Stream> ConnectLockedAsync(Project project, bool explicitStart, CancellationToken ct)
+    {
+        Process? child = null;
+        var ready = false;
+        var delay = 2;
+        try
+        {
+            while (true)
+            {
+                if (await Ipc.TryConnectAsync(project, ct) is { } connected)
+                {
+                    ready = true;
+                    return connected;
+                }
+                if (!explicitStart && DaemonControl.IsHeld(project))
+                    throw DaemonControl.HeldError(project);
                 if (child is { HasExited: true, ExitCode: not 0 })
                 {
-                    var error = (await child.StandardError.ReadToEndAsync(token)).Trim();
+                    var error = (await child.StandardError.ReadToEndAsync(ct)).Trim();
                     throw new IOException(error.Length == 0 ? $"mvec daemon exited with code {child.ExitCode}." : error);
                 }
                 if (child is { HasExited: true })
@@ -34,35 +67,61 @@ internal static class DaemonClient
                     child.Dispose();
                     child = null;
                 }
-
-                // Only one client launches at a time. The daemon itself still owns the
-                // index lock, including when started explicitly in the foreground.
-                launch ??= DaemonLock.TryAcquire(project, "launch.lock");
-                if (launch is not null && child is null && CanLaunch(project))
+                if (child is null && !DaemonLock.IsHeld(project))
                 {
+                    RequireConfig(project);
                     child = Start(project);
-                    retryDelay = 2;
+                    delay = 2;
                 }
-
-                await Task.Delay(retryDelay, token);
-                retryDelay = Math.Min(40, retryDelay * 2);
+                await Task.Delay(delay, ct);
+                delay = Math.Min(40, delay * 2);
             }
-        }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
-        {
-            throw new IOException($"Timed out connecting to the mvec daemon for {project.Root}. See {project.DaemonLog}.");
         }
         finally
         {
-            child?.Dispose();
-            launch?.Dispose();
+            if (child is not null)
+            {
+                using (child)
+                    if (!ready && !child.HasExited)
+                        await ReapUnpublishedChildAsync(project, child);
+            }
         }
     }
 
-    private static bool CanLaunch(Project project)
+    private static async Task ReapUnpublishedChildAsync(Project project, Process child)
     {
-        using var owner = DaemonLock.TryAcquire(project);
-        return owner is not null;
+        // Only this launcher owns this exact subprocess; no PID from disk or a status reply is signaled.
+        // If it has taken ownership, leave the daemon to normal lifecycle control.
+        // Acquire the fence before killing so a usable endpoint cannot appear between the check and reap.
+        for (var attempt = 0; attempt < 3 && !child.HasExited; attempt++)
+        {
+            using var fence = DaemonLock.TryAcquire(project);
+            if (fence is null)
+            {
+                await Task.Delay(5);
+                continue;
+            }
+            try { child.Kill(); }
+            catch (InvalidOperationException) when (child.HasExited) { }
+            await child.WaitForExitAsync();
+            return;
+        }
+    }
+
+    private static CancellationTokenSource StartupDeadline(CancellationToken ct)
+    {
+        var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        deadline.CancelAfter(TimeSpan.FromSeconds(12));
+        return deadline;
+    }
+
+    private static IOException StartupTimeout(Project project) =>
+        new($"Timed out connecting to the mvec daemon for {project.Root}. See {project.DaemonLog}.");
+
+    private static void RequireConfig(Project project)
+    {
+        if (!File.Exists(project.ConfigPath))
+            throw new IOException("No mvec project configuration. Run mvec init in the project first.");
     }
 
     private static Process Start(Project project)
@@ -90,9 +149,24 @@ internal static class DaemonClient
 
 internal static class DaemonLock
 {
-    public static FileStream? TryAcquire(Project project, string name = "daemon.lock")
+    public static FileStream? TryAcquire(Project project, string name = "daemon.lock") =>
+        TryOpen(ProjectPath(project, name), FileMode.OpenOrCreate);
+
+    public static bool IsHeld(Project project, string name = "daemon.lock")
     {
-        try { return new FileStream(Path.Join(project.State, name), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None); }
+        try
+        {
+            using var handle = TryOpen(ProjectPath(project, name), FileMode.Open);
+            return handle is null;
+        }
+        catch (IOException ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { return false; }
+    }
+
+    private static string ProjectPath(Project project, string name) => Path.Join(project.State, name);
+
+    private static FileStream? TryOpen(string path, FileMode mode)
+    {
+        try { return new FileStream(path, mode, FileAccess.ReadWrite, FileShare.None, bufferSize: 1); }
         // FileStream reports the Win32 sharing violation or the native EWOULDBLOCK.
         catch (IOException ex) when (ex.HResult == (OperatingSystem.IsWindows() ? unchecked((int)0x80070020)
             : OperatingSystem.IsMacOS() ? 35 : 11))
