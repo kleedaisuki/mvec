@@ -8,9 +8,10 @@ source lines and can include the complete matching text.
 
 ## Quick start
 
-Download the native distribution from the
-[Actions run](https://github.com/kleedaisuki/mvec/actions/workflows/native.yml)
-for your platform. Keep the Vec1, HNSW and SQLite libraries alongside the executable.
+Download the native distribution and checksum manifest from
+[GitHub Releases](https://github.com/kleedaisuki/mvec/releases/latest)
+for your platform. Keep the Vec1, HNSW and SQLite libraries alongside the
+executable. Run `mvec --version` to check the installed build.
 On Unix, restore the executable bit if your archive extractor drops it
 (`chmod +x mvec`). On Windows use `mvec.exe`.
 

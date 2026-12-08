@@ -46,6 +46,8 @@ internal sealed partial class Journey(string executable, string scratch)
         endpoint = address + "/embeddings";
         try
         {
+            var version = await RunAsync(working, "--version");
+            Check(version.Exit == 0 && version.Out.Trim() == $"mvec {BuildInfo.Version}", "published CLI reports the build version");
             await ActivationAsync(Path.Join(working, "auto"));
             await ExplicitIndexAsync(Path.Join(working, "index"));
             await DaemonLifecycleAsync(Path.Join(working, "control"));
@@ -903,8 +905,10 @@ internal sealed partial class Journey(string executable, string scratch)
     {
         using var child = Start(project, compact ? ["mcp", "--format", "compact"] : ["mcp"]);
         await child.StandardInput.WriteLineAsync("""{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}""");
-        Check(Text(Parse((await child.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(10)))!)
-            .GetProperty("result"), "protocolVersion") == "2025-11-25", "MCP handshake");
+        var handshake = Parse((await child.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(10)))!)
+            .GetProperty("result");
+        Check(Text(handshake, "protocolVersion") == "2025-11-25"
+            && Text(handshake.GetProperty("serverInfo"), "version") == BuildInfo.Version, "MCP handshake reports the build version");
         await child.StandardInput.WriteLineAsync("""{"jsonrpc":"2.0","method":"notifications/initialized"}""");
         await child.StandardInput.WriteLineAsync("""{"jsonrpc":"2.0","id":0,"method":"tools/list"}""");
         var tools = Parse((await child.StandardOutput.ReadLineAsync().WaitAsync(TimeSpan.FromSeconds(10)))!)

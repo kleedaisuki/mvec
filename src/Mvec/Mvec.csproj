@@ -2,6 +2,7 @@
   <PropertyGroup>
     <OutputType>Exe</OutputType>
     <AssemblyName>mvec</AssemblyName>
+    <Version>0.2.0</Version>
     <PublishAot>true</PublishAot>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <VecRoot>$(MSBuildThisFileDirectory)../../native/vec1</VecRoot>

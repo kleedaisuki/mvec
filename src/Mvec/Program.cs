@@ -55,6 +55,12 @@ internal static partial class Program
 
     private static async Task<int> RunAsync(string[] args, CancellationToken ct)
     {
+        if (args is ["--version"])
+        {
+            Console.WriteLine($"mvec {BuildInfo.Version}");
+            return 0;
+        }
+
         var first = 0;
         string? root = null;
         while (first < args.Length && args[first] == "--project")
@@ -175,6 +181,7 @@ internal static partial class Program
     private static void Help() => Console.WriteLine("""
         Usage: mvec QUERY [PATH_OR_REGEX ...] [options]
                mvec <command> [--project DIR] [options]
+               mvec --version
           init                  Write .mvec/config.toml
           daemon COMMAND        Start, stop, restart, inspect or follow the project's daemon
           serve                 Alias for daemon foreground

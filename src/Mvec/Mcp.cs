@@ -88,7 +88,7 @@ internal static class Mcp
     {
         var offered = TryProperty(parameters, "protocolVersion", out var version) ? version.GetString() : null;
         var selected = offered is "2024-11-05" or "2025-03-26" or "2025-06-18" ? offered : Version;
-        return $$$"""{"protocolVersion":"{{{selected}}}","capabilities":{"tools":{}},"serverInfo":{"name":"mvec","version":"0.1.0"}}""";
+        return $$$"""{"protocolVersion":"{{{selected}}}","capabilities":{"tools":{}},"serverInfo":{"name":"mvec","version":"{{{BuildInfo.Version}}}"}}""";
     }
 
     private static async Task CallAsync(Project project, JsonElement id, JsonElement parameters, bool compact, CancellationToken ct)
